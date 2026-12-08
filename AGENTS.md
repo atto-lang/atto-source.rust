@@ -1,0 +1,3 @@
+# Atto Rust repository guidance
+
+Follow the canonical [organization AGENTS.md](https://github.com/atto-lang/.github/blob/main/AGENTS.md) and [AOT/zero-GC policy](https://github.com/atto-lang/.github/blob/main/docs/AOT_ZERO_GC_DYNAMISM_POLICY.md). Rust-first tooling and verification. Require exact-head material execution; no zero-step pass or unapproved private-source export. No merge of unreviewed draft work. Preserve shared language semantics; unsupported features fail closed before code generation. Own machine-code emission; do not import another code generator as a mandatory dependency. Never infer guest safety from Rust host safety alone.

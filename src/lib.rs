@@ -1,0 +1,164 @@
+#![forbid(unsafe_code)]
+//! Bounded trusted scalar bootstrap; no external code generator.
+pub const MAX_SOURCE: usize = 4096;
+const MAX_TOKENS: usize = 256;
+const MAX_DEPTH: usize = 32;
+
+#[derive(Clone, Copy, Debug)]
+pub enum Op { Add, Sub, Mul }
+#[derive(Debug)]
+pub enum Expr {
+    Int(i64),
+    Binary(Op, Box<Expr>, Box<Expr>),
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow }
+
+#[derive(Debug, PartialEq)]
+enum Token<'a> { Word(&'a str), Num(&'a str), Punct(u8) }
+fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
+    if s.len() > MAX_SOURCE { return Err(Error::Limit); }
+    if !s.is_ascii() { return Err(Error::Unsupported); }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; continue; }
+        let start = i;
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            out.push(Token::Word(&s[start..i]));
+        } else if b[i].is_ascii_digit() {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            out.push(Token::Num(&s[start..i]));
+        } else if b"():{};+-*".contains(&b[i]) {
+            out.push(Token::Punct(b[i])); i += 1;
+        } else { return Err(Error::Unsupported); }
+        if out.len() > MAX_TOKENS { return Err(Error::Limit); }
+    }
+    Ok(out)
+}
+struct Parser<'a> { tokens: Vec<Token<'a>>, at: usize }
+impl<'a> Parser<'a> {
+    fn take(&mut self, t: Token<'a>) -> bool {
+        if self.tokens.get(self.at) == Some(&t) { self.at += 1; true } else { false }
+    }
+    fn require(&mut self, t: Token<'a>) -> Result<(), Error> {
+        if self.take(t) { Ok(()) } else { Err(Error::Syntax) }
+    }
+    fn atom(&mut self, depth: usize) -> Result<Expr, Error> {
+        if depth > MAX_DEPTH { return Err(Error::Limit); }
+        if self.take(Token::Punct(b'(')) {
+            let e = self.expr(depth + 1)?;
+            self.require(Token::Punct(b')'))?;
+            return Ok(e);
+        }
+        let negative = self.take(Token::Punct(b'-'));
+        match self.tokens.get(self.at) {
+            Some(Token::Num(s)) => {
+                let n = s.parse::<i128>().map_err(|_| Error::LiteralRange)?;
+                let signed = if negative { -n } else { n };
+                self.at += 1;
+                Ok(Expr::Int(i64::try_from(signed).map_err(|_| Error::LiteralRange)?))
+            }
+            _ => Err(Error::Syntax),
+        }
+    }
+    fn product(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.atom(depth)?;
+        while self.take(Token::Punct(b'*')) {
+            e = Expr::Binary(Op::Mul, Box::new(e), Box::new(self.atom(depth)?));
+        }
+        Ok(e)
+    }
+    fn expr(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.product(depth)?;
+        loop {
+            let op = if self.take(Token::Punct(b'+')) { Op::Add }
+            else if self.take(Token::Punct(b'-')) { Op::Sub }
+            else { break };
+            e = Expr::Binary(op, Box::new(e), Box::new(self.product(depth)?));
+        }
+        Ok(e)
+    }
+}
+pub fn parse(source: &str) -> Result<Expr, Error> {
+    let mut p = Parser { tokens: lex(source)?, at: 0 };
+    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return"].contains(w))) {
+        return Err(Error::Unsupported);
+    }
+    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{'),Token::Word("return")] { p.require(t)?; }
+    let e = p.expr(0)?;
+    p.require(Token::Punct(b';'))?;
+    p.require(Token::Punct(b'}'))?;
+    if p.at != p.tokens.len() { return Err(Error::Unsupported); }
+    Ok(e)
+}
+// Independent wide-integer evaluator: not a native execution substitute.
+pub fn evaluate(e: &Expr) -> Result<i64, Error> {
+    match e {
+        Expr::Int(n) => Ok(*n),
+        Expr::Binary(op, a, b) => {
+            let a = i128::from(evaluate(a)?);
+            let b = i128::from(evaluate(b)?);
+            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b };
+            i64::try_from(n).map_err(|_| Error::Overflow)
+        }
+    }
+}
+fn emit(e: &Expr, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
+    match e {
+        Expr::Int(n) => { code.extend([0x48, 0xb8]); code.extend(n.to_le_bytes()); }
+        Expr::Binary(op, a, b) => {
+            emit(a, code, branches);
+            code.push(0x50); // push rax
+            emit(b, code, branches);
+            code.push(0x59); // pop rcx (left operand)
+            match op {
+                Op::Add => code.extend([0x48,0x01,0xc8]),
+                Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
+                Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+            }
+            code.extend([0x0f,0x80]); // jo rel32
+            branches.push(code.len());
+            code.extend([0;4]);
+        }
+    }
+}
+fn put16(b: &mut [u8], off: usize, n: u16) { b[off..off+2].copy_from_slice(&n.to_le_bytes()); }
+fn put32(b: &mut [u8], off: usize, n: u32) { b[off..off+4].copy_from_slice(&n.to_le_bytes()); }
+fn put64(b: &mut [u8], off: usize, n: u64) { b[off..off+8].copy_from_slice(&n.to_le_bytes()); }
+/// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
+/// exit 70 on checked arithmetic overflow; 74 on unsuccessful write.
+pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
+    let e = parse(source)?;
+    let mut code = Vec::new();
+    let mut branches = Vec::new();
+    emit(&e, &mut code, &mut branches);
+    code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
+        0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
+        0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    let overflow = code.len();
+    code.extend([0xbf,70,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    for off in branches {
+        let rel = i32::try_from(overflow - (off + 4)).map_err(|_| Error::Limit)?;
+        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
+    }
+    const HEADER: usize = 64 + 2 * 56;
+    const BASE: u64 = 0x400000;
+    let size = (HEADER + code.len()) as u64;
+    let mut elf = vec![0; HEADER];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    put16(&mut elf,16,2); put16(&mut elf,18,62); put32(&mut elf,20,1);
+    put64(&mut elf,24,BASE + HEADER as u64); put64(&mut elf,32,64);
+    put16(&mut elf,52,64); put16(&mut elf,54,56); put16(&mut elf,56,2);
+    // One RX PT_LOAD segment, then non-executable PT_GNU_STACK.
+    put32(&mut elf,64,1); put32(&mut elf,68,5);
+    put64(&mut elf,80,BASE); put64(&mut elf,88,BASE);
+    put64(&mut elf,96,size); put64(&mut elf,104,size); put64(&mut elf,112,4096);
+    put32(&mut elf,120,0x6474e551); put32(&mut elf,124,6); put64(&mut elf,168,16);
+    elf.extend(code);
+    Ok(elf)
+}
