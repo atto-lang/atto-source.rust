@@ -1,0 +1,21 @@
+name: Rust bootstrap host checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc --version && cargo --version
+      - run: cargo test --locked --all-targets
+      - run: cargo build --locked
+      - run: |
+          target/debug/atto-rust --version
+          target/debug/atto-rust --help
+          set +e
+          target/debug/atto-rust unsupported.atto
+          status=$?
+          set -e
+          test "$status" -eq 2
