@@ -4,12 +4,24 @@ Rapid AOT and optimizing AOT use independent direct code generation; optional JI
 
 Source -> typed HIR -> verified MIR -> machine IR -> native emission. Use safe Rust by default; isolate and audit any unsafe boundary. Sealed AOT has no runtime compiler, interpreter or fallback. Zero guest tracing GC and process zero-GC are separate evidence gates.
 
+Fast and optimizing native tiers share typed, verified IR. The baseline tier prioritizes compilation latency; the optimizing tier must validate transformations against the same semantics. Linux x86-64 ELF object emission comes first, then AArch64. Sealed AOT never falls back to JIT; optional JIT is a separate profile.
+
 ## Agent-first semantic index
-Export versioned compiler facts to atto-index.rs: symbols, exact spans, resolved imports, SSA def-use, actor heap crossings, effects, normal and exceptional CFG edges, defer/recover cleanup, ABI fingerprints, proof references and feature status. Never present syntax-only facts as verified. Recompute changed local bodies even when public interfaces are stable; invalidate transitive dependents when their consumed facts change. Include source/compiler/schema identity and explicit incomplete states. Index is not a compiler authority.
+
+Export versioned compiler facts to atto-index.rs: stable symbol identity plus revision, symbols, exact spans, resolved imports and reexports, module/namespace resolution, typed call and pipeline edges, SSA def-use, ownership and heap scope, actor heap crossings, effects, normal and exceptional CFG edges, defer/recover cleanup, ABI fingerprints, proof references and feature status. Never present syntax-only facts as verified, and never infer a verified fact from parser admission. Recompute changed local bodies even when public interfaces are stable; invalidate transitive dependents when their consumed facts change. Include source/compiler/spec/schema identity and explicit incomplete states. Use transactional generation publication. The index is not a compiler authority.
+
+Agent queries: resolve_symbol, actor_crossing_audit, pipeline_slice, impact_and_parity_slice. Distinguish normal, recoverable error and panic paths. Throw/raise must be handled or propagated to a statically verified handler; panic follows its separate contract. Indexing is not a substitute for verification.
+
+## Verification
+
+Host Rust safety does not establish guest memory safety. Track checked arithmetic, ownership conservation, cleanup on every exit, actor quota and generation invariants, mailbox linearizability and unsafe obligations. Require executed exact-head guest receipts and negative controls; distinguish passed, failed, unsupported and not executed. Use Rust tests, Kani bounded proofs, Loom modeled concurrency and independently checked SMT obligations. Record proof scope and negative controls. No unsupported feature is silently admitted. No claims of full AOT or zero GC before evidence.
 
 ## Milestones
-1. Checked scalar source-to-native execution and negative admission.
-2. Typed CFG, calls, modules, namespaces, pipelines and error cleanup.
-3. Ownership, lifetime and actor heap isolation with bounded mailboxes.
-4. Optimizing tier, incremental package interfaces, parallel codegen, translation validation.
-5. ARM64, optional JIT, supervision and broader parity.
+
+0. Checked scalar host reference, bounded parser, typed IR, direct x86-64 native object emission, positive/negative native guests.
+1. Typed CFG, calls, modules, namespaces, pipelines, error cleanup, optimization, incremental interface fingerprints and clean-build equivalence.
+2. Ownership, lifetime and actor heap isolation with bounded mailboxes, cancellation, mailbox linearizability and exactly-once cleanup.
+3. Parallel compilation, optional JIT, translation validation and broader parity.
+4. AArch64, supervision and deployment profiles.
+
+All milestones beyond the bootstrap are not executed. No claims of full AOT or zero GC before evidence.
