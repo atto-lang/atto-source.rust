@@ -3,6 +3,7 @@
 pub const MAX_SOURCE: usize = 4096;
 const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
+mod cfg;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
@@ -551,6 +552,7 @@ fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let mut zero_branches = Vec::new();
     let mut ssa = Vec::new();
     let result = lower_ssa(&e, &mut ssa)?;
+    cfg::validate_scalar(&ssa,result)?;
     let runtime=matches!(&e,Expr::Block(_,_));
     let mir = if runtime {ssa_to_slots(&ssa,result)?} else {ssa_to_stack(&ssa,result)?};
     // Runtime locals retain their execution path until effect-aware folding is implemented.

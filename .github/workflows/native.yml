@@ -101,3 +101,8 @@ jobs:
           z3 verification/val-slot-order.smt2 > val-slot.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > val-slot.expected
           diff -u val-slot.expected val-slot.out
+      - name: Verify abstract CFG dominance join
+        run: |
+          z3 verification/cfg-dominance.smt2 > cfg-dominance.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > cfg-dominance.expected
+          diff -u cfg-dominance.expected cfg-dominance.out
