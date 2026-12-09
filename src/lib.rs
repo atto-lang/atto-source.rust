@@ -1,59 +1,275 @@
 #![forbid(unsafe_code)]
+//! Bounded trusted scalar bootstrap; no external code generator.
+pub const MAX_SOURCE: usize = 4096;
+const MAX_TOKENS: usize = 256;
+const MAX_DEPTH: usize = 32;
 
-/// Narrow scalar seed: exactly a constant-returning canonical main.
-/// All other source is rejected; this is not a general frontend.
-pub fn parse(source: &str) -> Result<i64, &'static str> {
-    if source.len() > 4096 { return Err("E_LIMIT"); }
-    let body = source.trim().strip_prefix("pub fnc main(): int {")
-        .and_then(|s| s.strip_suffix('}')).ok_or("E_UNSUPPORTED")?;
-    let literal = body.trim().strip_prefix("return ").and_then(|s| s.strip_suffix(';')).ok_or("E_UNSUPPORTED")?.trim();
-    let digits = literal.strip_prefix('-').unwrap_or(literal);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) { return Err("E_UNSUPPORTED"); }
-    literal.parse().map_err(|_| "E_RANGE")
+#[derive(Clone, Copy, Debug)]
+pub enum Op { Add, Sub, Mul }
+#[derive(Debug)]
+pub enum Expr {
+    Int(i64),
+    Binary(Op, Box<Expr>, Box<Expr>),
 }
-/// SysV x86-64 leaf function returning i64 in RAX: movabs rax, imm64; ret.
-pub fn emit_x64(value: i64) -> [u8; 11] {
-    let mut code = [0u8; 11];
-    code[0] = 0x48; code[1] = 0xb8;
-    code[2..10].copy_from_slice(&value.to_le_bytes()); code[10] = 0xc3;
-    code
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow }
+
+#[derive(Debug, PartialEq)]
+enum Token<'a> { Word(&'a str), Num(&'a str), Punct(u8) }
+fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
+    if s.len() > MAX_SOURCE { return Err(Error::Limit); }
+    if !s.is_ascii() { return Err(Error::Unsupported); }
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i].is_ascii_whitespace() { i += 1; continue; }
+        let start = i;
+        if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            i += 1;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') { i += 1; }
+            out.push(Token::Word(&s[start..i]));
+        } else if b[i].is_ascii_digit() {
+            i += 1;
+            while i < b.len() && b[i].is_ascii_digit() { i += 1; }
+            out.push(Token::Num(&s[start..i]));
+        } else if b"():{};+-*".contains(&b[i]) {
+            out.push(Token::Punct(b[i])); i += 1;
+        } else { return Err(Error::Unsupported); }
+        if out.len() > MAX_TOKENS { return Err(Error::Limit); }
+    }
+    Ok(out)
+}
+struct Parser<'a> { tokens: Vec<Token<'a>>, at: usize }
+impl<'a> Parser<'a> {
+    fn take(&mut self, t: Token<'a>) -> bool {
+        if self.tokens.get(self.at) == Some(&t) { self.at += 1; true } else { false }
+    }
+    fn require(&mut self, t: Token<'a>) -> Result<(), Error> {
+        if self.take(t) { Ok(()) } else { Err(Error::Syntax) }
+    }
+    fn atom(&mut self, depth: usize) -> Result<Expr, Error> {
+        if depth > MAX_DEPTH { return Err(Error::Limit); }
+        if self.take(Token::Punct(b'(')) {
+            let e = self.expr(depth + 1)?;
+            self.require(Token::Punct(b')'))?;
+            return Ok(e);
+        }
+        let negative = self.take(Token::Punct(b'-'));
+        match self.tokens.get(self.at) {
+            Some(Token::Num(s)) => {
+                let n = s.parse::<i128>().map_err(|_| Error::LiteralRange)?;
+                let signed = if negative { -n } else { n };
+                self.at += 1;
+                Ok(Expr::Int(i64::try_from(signed).map_err(|_| Error::LiteralRange)?))
+            }
+            _ => Err(Error::Syntax),
+        }
+    }
+    fn product(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.atom(depth)?;
+        while self.take(Token::Punct(b'*')) {
+            e = Expr::Binary(Op::Mul, Box::new(e), Box::new(self.atom(depth)?));
+        }
+        Ok(e)
+    }
+    fn expr(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.product(depth)?;
+        loop {
+            let op = if self.take(Token::Punct(b'+')) { Op::Add }
+            else if self.take(Token::Punct(b'-')) { Op::Sub }
+            else { break };
+            e = Expr::Binary(op, Box::new(e), Box::new(self.product(depth)?));
+        }
+        Ok(e)
+    }
+}
+pub fn parse(source: &str) -> Result<Expr, Error> {
+    let mut p = Parser { tokens: lex(source)?, at: 0 };
+    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return"].contains(w))) {
+        return Err(Error::Unsupported);
+    }
+    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{'),Token::Word("return")] { p.require(t)?; }
+    let e = p.expr(0)?;
+    p.require(Token::Punct(b';'))?;
+    p.require(Token::Punct(b'}'))?;
+    if p.at != p.tokens.len() { return Err(Error::Unsupported); }
+    Ok(e)
+}
+// Independent wide-integer evaluator: not a native execution substitute.
+pub fn evaluate(e: &Expr) -> Result<i64, Error> {
+    match e {
+        Expr::Int(n) => Ok(*n),
+        Expr::Binary(op, a, b) => {
+            let a = i128::from(evaluate(a)?);
+            let b = i128::from(evaluate(b)?);
+            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b };
+            i64::try_from(n).map_err(|_| Error::Overflow)
+        }
+    }
+}
+/// Checked stack MIR. An operation consumes two i64 values and may trap
+/// on overflow; there is exactly one successful result at termination.
+#[derive(Clone, Copy, Debug)]
+enum Inst { Const(i64), Checked(Op) }
+fn lower(e: &Expr, out: &mut Vec<Inst>) {
+    match e {
+        Expr::Int(n) => out.push(Inst::Const(*n)),
+        Expr::Binary(op, a, b) => { lower(a,out); lower(b,out); out.push(Inst::Checked(*op)); }
+    }
+}
+struct VerifiedMir(Vec<Inst>);
+fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
+    if code.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let mut depth = 0usize;
+    for inst in &code {
+        match inst {
+            Inst::Const(_) => { depth += 1; if depth > MAX_TOKENS { return Err(Error::Limit); } }
+            Inst::Checked(_) => { if depth < 2 { return Err(Error::Syntax); } depth -= 1; }
+        }
+    }
+    if depth != 1 { return Err(Error::Syntax); }
+    Ok(VerifiedMir(code))
+}
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
+    for inst in &mir.0 {
+        match inst {
+            Inst::Const(n) => {
+                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
+                code.push(0x50); // push operand
+            }
+            Inst::Checked(op) => {
+                code.extend([0x58,0x59]); // pop right into rax, left into rcx
+                match op {
+                    Op::Add => code.extend([0x48,0x01,0xc8]),
+                    Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
+                    Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+                }
+                code.extend([0x0f,0x80]); // jo rel32, before publishing result
+                branches.push(code.len()); code.extend([0;4]);
+                code.push(0x50);
+            }
+        }
+    }
+    code.push(0x58); // sole verified result
+}
+#[cfg(test)]
+mod mir_tests {
+    use super::*;
+    #[test]
+    fn reject_malformed_mir() {
+        for code in [vec![],vec![Inst::Checked(Op::Add)],vec![Inst::Const(1),Inst::Const(2)],
+            vec![Inst::Const(1),Inst::Checked(Op::Sub)],vec![Inst::Const(0);MAX_TOKENS+1]] {
+            assert!(verify(code).is_err());
+        }
+        assert!(verify(vec![Inst::Const(1),Inst::Const(2),Inst::Checked(Op::Mul)]).is_ok());
+    }
+    #[test]
+    fn verify_all_small_instruction_shapes() {
+        for len in 0..=10 {
+            for bits in 0..(1usize << len) {
+                let mut depth=0i32; let mut valid=true; let mut code=Vec::new();
+                for i in 0..len {
+                    if bits & (1<<i)==0 { depth+=1; code.push(Inst::Const(0)); }
+                    else { if depth<2 { valid=false; } depth-=1; code.push(Inst::Checked(Op::Add)); }
+                }
+                assert_eq!(verify(code).is_ok(),valid && depth==1);
+            }
+        }
+    }
+}
+fn put16(b: &mut [u8], off: usize, n: u16) { b[off..off+2].copy_from_slice(&n.to_le_bytes()); }
+fn put32(b: &mut [u8], off: usize, n: u32) { b[off..off+4].copy_from_slice(&n.to_le_bytes()); }
+fn put64(b: &mut [u8], off: usize, n: u64) { b[off..off+8].copy_from_slice(&n.to_le_bytes()); }
+/// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
+/// exit 70 on checked arithmetic overflow; 74 on unsuccessful write.
+pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
+    let e = parse(source)?;
+    let mut code = Vec::new();
+    let mut branches = Vec::new();
+    let mut instructions = Vec::new();
+    lower(&e, &mut instructions);
+    let mir = verify(instructions)?;
+    emit(&mir, &mut code, &mut branches);
+    code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
+        0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
+        0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    let overflow = code.len();
+    code.extend([0xbf,70,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    for off in branches {
+        let rel = i32::try_from(overflow - (off + 4)).map_err(|_| Error::Limit)?;
+        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
+    }
+    const HEADER: usize = 64 + 2 * 56;
+    const BASE: u64 = 0x400000;
+    let size = (HEADER + code.len()) as u64;
+    let mut elf = vec![0; HEADER];
+    elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+    put16(&mut elf,16,2); put16(&mut elf,18,62); put32(&mut elf,20,1);
+    put64(&mut elf,24,BASE + HEADER as u64); put64(&mut elf,32,64);
+    put16(&mut elf,52,64); put16(&mut elf,54,56); put16(&mut elf,56,2);
+    // One RX PT_LOAD segment, then non-executable PT_GNU_STACK.
+    put32(&mut elf,64,1); put32(&mut elf,68,5);
+    put64(&mut elf,80,BASE); put64(&mut elf,88,BASE);
+    put64(&mut elf,96,size); put64(&mut elf,104,size); put64(&mut elf,112,4096);
+    put32(&mut elf,120,0x6474e551); put32(&mut elf,124,6); put64(&mut elf,168,16);
+    elf.extend(code);
+    Ok(elf)
 }
 
-/// Checked host arithmetic reference. Host Rust safety is not guest evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Op { Add, Sub, Mul, Div }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fault { Overflow, DivisionByZero }
-pub fn eval(op: Op, a: i64, b: i64) -> Result<i64, Fault> {
-    if op == Op::Div && b == 0 { return Err(Fault::DivisionByZero); }
-    match op {
-        Op::Add => a.checked_add(b), Op::Sub => a.checked_sub(b),
-        Op::Mul => a.checked_mul(b), Op::Div => a.checked_div(b),
-    }.ok_or(Fault::Overflow)
+/// Independent host arithmetic oracle, including division fault distinction.
+/// This API does not admit division in the source compiler.
+pub mod arithmetic_reference {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Operation { Add, Sub, Mul, Div }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault { Overflow, DivisionByZero }
+    pub fn checked(op: Operation, a: i64, b: i64) -> Result<i64, Fault> {
+        if op == Operation::Div && b == 0 { return Err(Fault::DivisionByZero); }
+        match op {
+            Operation::Add => a.checked_add(b), Operation::Sub => a.checked_sub(b),
+            Operation::Mul => a.checked_mul(b), Operation::Div => a.checked_div(b),
+        }.ok_or(Fault::Overflow)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn widened_oracle_and_fault_identity() {
+            let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div] {
+                let (x,y) = (i128::from(a),i128::from(b));
+                let expected = if op == Operation::Div && b == 0 { Err(Fault::DivisionByZero) } else {
+                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y };
+                    i64::try_from(z).map_err(|_| Fault::Overflow)
+                };
+                assert_eq!(checked(op,a,b),expected);
+            }}}
+            assert_eq!(checked(Operation::Div,i64::MIN,-1),Err(Fault::Overflow));
+            assert_eq!(checked(Operation::Div,0,0),Err(Fault::DivisionByZero));
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+mod native_layout_tests {
     use super::*;
-    #[test] fn boundaries() {
-        for x in [i64::MIN,-1,0,1,i64::MAX] {
-            assert_eq!(parse(&format!("pub fnc main(): int {{ return {x}; }}")), Ok(x));
-            let b = emit_x64(x); assert_eq!(&b[..2], &[0x48,0xb8]); assert_eq!(&b[2..10], &x.to_le_bytes()); assert_eq!(b[10],0xc3);
-        }
-    }
-    #[test] fn reject() {
-        for s in ["", "actor A {}", "pub fnc main(): int { return 1+2; }", "pub fnc main(): int { return 9223372036854775808; }", "pub fnc main(): int { return 0; } trailing"] { assert!(parse(s).is_err()); }
-    }
+    fn u32_at(bytes: &[u8], n: usize) -> u32 { u32::from_le_bytes(bytes[n..n+4].try_into().unwrap()) }
+    fn u64_at(bytes: &[u8], n: usize) -> u64 { u64::from_le_bytes(bytes[n..n+8].try_into().unwrap()) }
     #[test]
-    fn compare_widened_oracle() {
-        let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
-        for a in xs { for b in xs { for op in [Op::Add,Op::Sub,Op::Mul,Op::Div] {
-            let (x,y) = (i128::from(a),i128::from(b));
-            let expected = if op == Op::Div && b == 0 { Err(Fault::DivisionByZero) } else {
-                let z = match op { Op::Add=>x+y,Op::Sub=>x-y,Op::Mul=>x*y,Op::Div=>x/y };
-                i64::try_from(z).map_err(|_| Fault::Overflow)
-            };
-            assert_eq!(eval(op,a,b),expected);
-        }}}
+    fn executable_layout_and_non_executable_stack() {
+        for expression in ["0","-9223372036854775808","2+3*4","9223372036854775807+1"] {
+            let bytes = compile(&format!("pub fnc main(): int {{ return {expression}; }}")).unwrap();
+            assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01");
+            assert_eq!(u64_at(&bytes,24), 0x400000+176);
+            assert_eq!(u64_at(&bytes,32),64);
+            assert_eq!(u32_at(&bytes,64),1);
+            assert_eq!(u32_at(&bytes,68),5);
+            assert_eq!(u64_at(&bytes,96),bytes.len() as u64);
+            assert_eq!(u64_at(&bytes,104),bytes.len() as u64);
+            assert_eq!(u32_at(&bytes,120),0x6474e551);
+            assert_eq!(u32_at(&bytes,124),6);
+            assert_eq!(u64_at(&bytes,168),16);
+        }
     }
 }

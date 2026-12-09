@@ -1,23 +1,109 @@
-#![cfg(all(target_os="linux",target_arch="x86_64"))]
-use std::{fs,process::Command};
+use atto_rust::{compile, evaluate, parse, Error};
+
+fn source(e: &str) -> String { format!("pub fnc main(): int {{ return {e}; }}") }
+
 #[test]
-fn native_guest() {
-    let dir=std::env::temp_dir().join(format!("atto-native-{}",std::process::id()));
-    fs::create_dir(&dir).unwrap();
-    for x in [i64::MIN,-1,0,1,42,i64::MAX] {
-        let source=format!("pub fnc main(): int {{ return {x}; }}");
-        fs::write(dir.join("guest.atto"),source).unwrap();
-        let out=Command::new(env!("CARGO_BIN_EXE_atto-rust-stage0")).arg(dir.join("guest.atto")).output().unwrap();
-        assert!(out.status.success()); assert_eq!(out.stdout.len(),11);
-        fs::write(dir.join("guest.bin"),out.stdout).unwrap();
-        fs::write(dir.join("guest.S"),".text\n.globl atto_guest\n.type atto_guest,@function\natto_guest:\n.incbin \"guest.bin\"\n.section .note.GNU-stack,\"\",@progbits\n").unwrap();
-        fs::write(dir.join("host.rs"),format!("extern \"C\" {{ fn atto_guest() -> i64; }} fn main() {{ assert_eq!(unsafe {{ atto_guest() }}, {x}i64); }}")).unwrap();
-        assert!(Command::new("cc").current_dir(&dir).args(["-c","guest.S","-o","guest.o"]).status().unwrap().success());
-        assert!(Command::new("rustc").current_dir(&dir).args(["host.rs","-C","link-arg=guest.o","-o","guest"]).status().unwrap().success());
-        assert!(Command::new(dir.join("guest")).status().unwrap().success());
+fn rejected_before_artifact() {
+    for s in ["actor A {}", "pub fnc main(): int { return 1 / 2; }",
+        "pub fnc main(): int { return 9223372036854775808; }",
+        "pub fnc main(): int { return 1; } extra",
+        "pub fnc main(): int { return 1; } pub fnc main(): int { return 2; }"] {
+        assert!(compile(s).is_err(), "{s}");
     }
-    fs::write(dir.join("guest.atto"),"actor A {}").unwrap();
-    let out=Command::new(env!("CARGO_BIN_EXE_atto-rust-stage0")).arg(dir.join("guest.atto")).output().unwrap();
-    assert!(!out.status.success()); assert!(out.stdout.is_empty());
+    assert!(matches!(compile(&" ".repeat(4097)), Err(Error::Limit)));
+    assert!(matches!(compile(&source(&format!("{}1{}", "(".repeat(33), ")".repeat(33)))), Err(Error::Limit)));
+}
+
+#[test]
+fn deterministic_bytes() {
+    let s = source("2 + 3 * 4");
+    assert_eq!(compile(&s).unwrap(), compile(&s).unwrap());
+    assert_eq!(evaluate(&parse(&s).unwrap()), Ok(14));
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn native_differential() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("atto-rust-native-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
+    let mut count = 0;
+    for a in values {
+        for b in values {
+            for op in ["+", "-", "*"] {
+                let s = source(&format!("({a}) {op} ({b})"));
+                let expected = evaluate(&parse(&s).unwrap());
+                let path = dir.join(format!("guest-{count}"));
+                fs::write(&path, compile(&s).unwrap()).unwrap();
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+                let output = Command::new(&path).output().unwrap();
+                match expected {
+                    Ok(n) => { assert!(output.status.success(), "{s}"); assert_eq!(output.stdout, n.to_le_bytes(), "{s}"); }
+                    Err(Error::Overflow) => { assert_eq!(output.status.code(), Some(70), "{s}"); assert!(output.stdout.is_empty()); }
+                    Err(e) => panic!("unexpected reference error {e:?}"),
+                }
+                count += 1;
+            }
+        }
+    }
+    for (expr, expected) in [("2 + 3 * 4", Some(14_i64)), ("(2 + 3) * 4", Some(20)), ("9223372036854775807 + 1 - 1", None)] {
+        let path = dir.join(format!("guest-{count}"));
+        fs::write(&path, compile(&source(expr)).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let result = Command::new(&path).output().unwrap();
+        match expected { Some(n) => { assert!(result.status.success()); assert_eq!(result.stdout,n.to_le_bytes()); }, None => assert_eq!(result.status.code(),Some(70)) }
+        count += 1;
+    }
+    fs::remove_dir_all(dir).unwrap();
+    println!("executed native guest cases: {count}");
+    assert_eq!(count,150);
+}
+
+#[test]
+fn independent_checked_host_reference() {
+    // Consolidated boundary corpus from PRs #3 and #4. Division remains host-only.
+    let values=[i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+    let mut cases=0;
+    for a in values { for b in values { for op in ["+","-","*","/"] {
+        let (x,y)=(i128::from(a),i128::from(b));
+        let wide=match op { "+"=>Some(x+y),"-"=>Some(x-y),"*"=>Some(x*y),_=>x.checked_div(y) };
+        let oracle=wide.and_then(|n|i64::try_from(n).ok());
+        let checked=match op { "+"=>a.checked_add(b),"-"=>a.checked_sub(b),"*"=>a.checked_mul(b),_=>a.checked_div(b) };
+        assert_eq!(checked,oracle);
+        if op!="/" {
+            let s=source(&format!("({a}) {op} ({b})"));
+            assert_eq!(evaluate(&parse(&s).unwrap()).ok(),oracle);
+        }
+        cases+=1;
+    }}}
+    assert_eq!(cases,484);
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn cli_constant_and_negative_admission() {
+    use std::{fs,process::Command};
+    let dir=std::env::temp_dir().join(format!("atto-rust-cli-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let input=dir.join("guest.atto"); let output=dir.join("guest");
+    let cli=env!("CARGO_BIN_EXE_attoc-rust");
+    for value in [i64::MIN,-1,0,1,42,i64::MAX] {
+        fs::write(&input,source(&value.to_string())).unwrap();
+        let result=Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap();
+        assert!(result.status.success(),"{:?}",result.stderr);
+        let result=Command::new(&output).output().unwrap();
+        assert!(result.status.success()); assert_eq!(result.stdout,value.to_le_bytes());
+        let before=fs::read(&output).unwrap();
+        assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
+        assert_eq!(fs::read(&output).unwrap(),before);
+        fs::remove_file(&output).unwrap();
+    }
+    for invalid in ["","actor A {}","pub fnc main(): int { return 9223372036854775808; }","pub fnc main(): int { return 1; } trailing"] {
+        fs::write(&input,invalid).unwrap();
+        assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
+        assert!(!output.exists());
+    }
     fs::remove_dir_all(dir).unwrap();
 }

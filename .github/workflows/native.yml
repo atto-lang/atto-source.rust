@@ -1,12 +1,32 @@
-name: Native stage zero
+name: Native scalar bootstrap
 on: [push, pull_request]
 permissions:
   contents: read
 jobs:
   native:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - run: rustc -Vv
-      - run: cargo test --offline --all-targets
-      - run: cargo build --offline --release
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Pin compiler and record candidate
+        run: |
+          rustup toolchain install 1.82.0 --profile minimal
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
+          rustc +1.82.0 -vV
+          uname -a
+          sha256sum tests/fixtures/scalar.atto
+      - name: Execute Rust and native guest tests
+        run: cargo +1.82.0 test --locked --all-targets -- --nocapture
+      - name: Build and run standalone guest
+        run: |
+          cargo +1.82.0 build --locked --release
+          target/release/attoc-rust compile tests/fixtures/scalar.atto -o guest
+          sha256sum guest
+          readelf -lW guest
+          ./guest > guest.out
+          test "$(od -An -td8 guest.out | tr -d '[:space:]')" = 20
+          test "$(wc -c < guest.out)" = 8

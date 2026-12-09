@@ -1,8 +1,18 @@
 [package]
-name = "atto-rust-stage0"
+name = "atto-rust"
 version = "0.1.0"
 edition = "2021"
-[dependencies]
+rust-version = "1.82"
+
+[[bin]]
+name = "attoc-rust"
+path = "src/main.rs"
+
+[workspace]
+resolver = "2"
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 overflow-checks = true

@@ -1,17 +1,46 @@
-use std::{env,fs,io::{self,Write},process::ExitCode};
-fn run() -> Result<(),String> {
-    let mut a=env::args_os().skip(1);
-    let first=a.next().ok_or("usage: atto-rust-stage0 FILE.atto")?;
-    if a.next().is_some(){return Err("E_ARGUMENTS".into());}
-    if first == "--version" { println!("attoc-rust 0.1.0 (NOT_CERTIFIED)"); return Ok(()); }
-    if first == "--help" { println!("Stage-0 bootstrap; compile a bounded scalar Attolang source file to x86-64 code.\nusage: atto-rust-stage0 FILE.atto"); return Ok(()); }
-    let path=first;
-    let f=fs::File::open(path).map_err(|e| e.to_string())?;
-    use std::io::Read;
-    let mut bytes=Vec::new(); f.take(4097).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
-    let source=std::str::from_utf8(&bytes).map_err(|_|"E_ENCODING")?;
-    let value=atto_rust_stage0::parse(source)?;
-    io::stdout().lock().write_all(&atto_rust_stage0::emit_x64(value)).map_err(|e|e.to_string())?;
+#![forbid(unsafe_code)]
+use std::io::{Read, Write};
+use std::path::Path;
+use std::{fs, process::ExitCode};
+
+fn run() -> Result<(), String> {
+    let a: Vec<_> = std::env::args_os().skip(1).collect();
+    if a.len() == 1 && a[0] == "--version" {
+        println!("attoc-rust {} (NOT_CERTIFIED)", env!("CARGO_PKG_VERSION")); return Ok(());
+    }
+    if a.len() == 1 && a[0] == "--help" {
+        println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT"); return Ok(());
+    }
+    let (input, output) = if a.len() == 2 && a[0] == "--check" {
+        (&a[1], None)
+    } else if a.len() == 4 && a[0] == "compile" && a[2] == "-o" {
+        (&a[1], Some(&a[3]))
+    } else { return Err("E_USAGE".into()); };
+    let mut source = String::new();
+    fs::File::open(input).map_err(|e| e.to_string())?
+        .take((atto_rust::MAX_SOURCE + 1) as u64).read_to_string(&mut source)
+        .map_err(|e| e.to_string())?;
+    let artifact = atto_rust::compile(&source).map_err(|e| format!("E_{e:?}").to_uppercase())?;
+    if let Some(output) = output {
+        write_new(Path::new(output), &artifact)?;
+    }
     Ok(())
 }
-fn main()->ExitCode{match run(){Ok(())=>ExitCode::SUCCESS,Err(e)=>{eprintln!("{e}");ExitCode::from(2)}}}
+#[cfg(unix)]
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o700)
+        .open(path).map_err(|e| e.to_string())?;
+    if let Err(e) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+        drop(file); let _ = fs::remove_file(path); return Err(e.to_string());
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn write_new(_path: &Path, _bytes: &[u8]) -> Result<(), String> { Err("E_UNSUPPORTED_HOST".into()) }
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => { eprintln!("{e}"); ExitCode::from(2) }
+    }
+}
