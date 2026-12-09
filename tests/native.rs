@@ -30,7 +30,7 @@ fn native_differential() {
     let dir = std::env::temp_dir().join(format!("atto-rust-native-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let path = dir.join("guest");
-    let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
+    let values = [i64::MIN, i64::MIN+1, -65536, -2, -1, 0, 1, 2, 65536, i64::MAX-1, i64::MAX];
     let mut count = 0;
     for a in values {
         for b in values {
@@ -57,5 +57,16 @@ fn native_differential() {
     }
     fs::remove_dir_all(dir).unwrap();
     println!("executed native guest cases: {count}");
-    assert_eq!(count,150);
+    assert_eq!(count,366);
+}
+
+#[test]
+fn checked_host_reference_boundaries() {
+    let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+    for a in xs { for b in xs {
+        for (symbol, expected) in [("+",a.checked_add(b)),("-",a.checked_sub(b)),("*",a.checked_mul(b))] {
+            let expr = parse(&source(&format!("({a}) {symbol} ({b})"))).unwrap();
+            assert_eq!(evaluate(&expr),expected.ok_or(Error::Overflow));
+        }
+    }}
 }
