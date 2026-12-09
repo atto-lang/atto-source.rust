@@ -80,3 +80,9 @@ jobs:
           z3 verification/ssa-order.smt2 > ssa-order.out
           printf 'unsat\nunsat\nunsat\nsat\nsat\n' > ssa-order.expected
           diff -u ssa-order.expected ssa-order.out
+      - name: Verify abstract first-fault composition
+        run: |
+          z3 verification/fault-order.smt2 > fault-order.out
+          cat fault-order.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fault-order.expected
+          diff -u fault-order.expected fault-order.out

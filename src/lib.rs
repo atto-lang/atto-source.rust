@@ -466,3 +466,98 @@ mod relocation_tests {
         assert_eq!(bytes,[0xa5;8]);
     }
 }
+
+#[cfg(test)]
+mod ir_differential {
+    use super::*;
+    use arithmetic_reference::{checked, Fault, Operation};
+
+    fn apply(op: Op, a: i64, b: i64) -> Result<i64, Error> {
+        let op = match op {
+            Op::Add=>Operation::Add, Op::Sub=>Operation::Sub,
+            Op::Mul=>Operation::Mul, Op::Div=>Operation::Div,
+            Op::Rem=>Operation::Rem, Op::Mod=>Operation::Mod,
+        };
+        checked(op,a,b).map_err(|e| match e {
+            Fault::Overflow=>Error::Overflow,
+            Fault::DivisionByZero=>Error::DivisionByZero,
+        })
+    }
+
+    // Validate the entire IR before interpreting any arithmetic.
+    // The evaluator uses definition-indexed storage, not a stack.
+    fn eval_ssa(code: &[Ssa], result: usize) -> Result<i64, Error> {
+        ssa_to_stack(code,result)?;
+        let mut values: Vec<i64> = Vec::new();
+        for inst in code {
+            let value = match *inst {
+                Ssa::Const(n)=>n,
+                Ssa::Binary {op,lhs,rhs}=>{
+                    let a=*values.get(lhs).ok_or(Error::Syntax)?;
+                    let b=*values.get(rhs).ok_or(Error::Syntax)?;
+                    apply(op,a,b)?
+                }
+            };
+            values.push(value);
+        }
+        values.get(result).copied().ok_or(Error::Syntax)
+    }
+
+    fn eval_mir(mir: &VerifiedMir) -> Result<i64, Error> {
+        let mut stack=Vec::new();
+        for inst in &mir.0 {
+            match *inst {
+                Inst::Const(n)=>stack.push(n),
+                Inst::Checked(op)=>{
+                    let b=stack.pop().ok_or(Error::Syntax)?;
+                    let a=stack.pop().ok_or(Error::Syntax)?;
+                    stack.push(apply(op,a,b)?);
+                }
+            }
+        }
+        match stack.as_slice() {
+            [n]=>Ok(*n),
+            _=>Err(Error::Syntax),
+        }
+    }
+
+    fn check(expr: &Expr) {
+        let mut ssa=Vec::new();
+        let result=lower_ssa(expr,&mut ssa).unwrap();
+        let mir=ssa_to_stack(&ssa,result).unwrap();
+        let expected=evaluate(expr);
+        assert_eq!(eval_ssa(&ssa,result),expected);
+        assert_eq!(eval_mir(&mir),expected);
+    }
+
+    fn binary(op: Op,a: Expr,b: Expr)->Expr {
+        Expr::Binary(op,Box::new(a),Box::new(b))
+    }
+
+    #[test]
+    fn exhaustive_nested_ir_correspondence() {
+        let ops=[Op::Add,Op::Sub,Op::Mul,Op::Div,Op::Rem,Op::Mod];
+        let xs=[i64::MIN,-1,0,1,i64::MAX];
+        let mut count=0;
+        for a in xs { for b in xs { for c in xs {
+            for inner in ops { for outer in ops {
+                check(&binary(outer,binary(inner,Expr::Int(a),Expr::Int(b)),Expr::Int(c)));
+                check(&binary(outer,Expr::Int(a),binary(inner,Expr::Int(b),Expr::Int(c))));
+                count+=2;
+            }}
+        }}}
+        assert_eq!(count,9000);
+    }
+
+    #[test]
+    fn competing_faults_and_invalid_ir() {
+        for source in [
+            "pub fnc main(): int { return (1 / 0) + (9223372036854775807 + 1); }",
+            "pub fnc main(): int { return (9223372036854775807 + 1) + (1 / 0); }",
+        ] { check(&parse(source).unwrap()); }
+        let invalid=[Ssa::Const(1),Ssa::Const(0),
+            Ssa::Binary{op:Op::Div,lhs:0,rhs:1},
+            Ssa::Binary{op:Op::Add,lhs:2,rhs:3}];
+        assert_eq!(eval_ssa(&invalid,3),Err(Error::Syntax));
+    }
+}
