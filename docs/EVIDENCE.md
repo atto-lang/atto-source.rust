@@ -27,3 +27,7 @@ Locally executed the exact verification/remainder-modulus.smt2 model using libz3
 Local libz3 4.13.3.0 executed verification/mod-word.smt2: 3 UNSAT, 2 SAT mutation controls. Model blob e1a1d7f03b7b400775cbf15317be470f986a1de3. This QF_BV model checks sign-aware 64-bit correction against 65-bit widened arithmetic under abstract truncating remainder bounds, including MIN divisor. It does not prove actual IDIV, instruction decoding, code generation, parser correctness or runtime fault precedence. Native CI is still required.
 
 Cross-backend parity obligations: compare checked division fault identity, truncating remainder sign, Euclidean modulus range, MIN/-1 special case, MIN divisor, and left-to-right fault precedence against each supported backend using the canonical spec and executed guests. Fixture exit statuses 70/71 are local to this backend; compare normalized semantic results, not raw exit status. All other backends remain unverified in this pass.
+
+## Stack MIR invariant
+
+Local libz3 4.13.3.0 executed verification/mir-stack.smt2: four UNSAT and two SAT controls. Git blob d5ef8a1faf953470b1168691bee53092d188b1b9. Abstract one-step transition preserves nonnegative bounded depth, rejects underflow and rejects an over-budget push. Induction requires an initially empty stack and a separate final-depth-one check; this does not establish actual Rust verifier or generated machine-code correctness. Added CI gate; not executed in GitHub Actions. Shared obligation for all stack-based lowerings, not a cross-backend parity receipt.

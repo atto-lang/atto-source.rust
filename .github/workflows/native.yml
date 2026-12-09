@@ -51,3 +51,9 @@ jobs:
           cat mod-word.out
           printf 'unsat\nunsat\nunsat\nsat\nsat\n' > mod-word.expected
           diff -u mod-word.expected mod-word.out
+      - name: Verify abstract stack MIR transition
+        run: |
+          z3 verification/mir-stack.smt2 > mir-stack.out
+          cat mir-stack.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mir-stack.expected
+          diff -u mir-stack.expected mir-stack.out
