@@ -1,0 +1,12 @@
+name: Native stage zero
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustc -Vv
+      - run: cargo test --offline --all-targets
+      - run: cargo build --offline --release
