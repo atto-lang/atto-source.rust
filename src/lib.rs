@@ -10,6 +10,8 @@ pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
 pub enum Expr {
     Int(i64),
     Name(String),
+    Local(usize),
+    Block(Vec<Expr>, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -120,11 +122,14 @@ struct HirExpr { ty: ScalarType, kind: HirKind }
 enum HirKind {
     Literal(i64),
     Constant { binding: usize, value: i64 },
+    Runtime { binding: usize, slot: usize },
     Checked(Op, Box<HirExpr>, Box<HirExpr>),
 }
 #[derive(Debug)]
-struct ConstBinding { name: String, ty: ScalarType, value: i64 }
-struct HirProgram { bindings: Vec<ConstBinding>, result: HirExpr }
+struct ConstBinding { name: String, ty: ScalarType, value: BindingValue }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingValue { Const(i64), Runtime(usize) }
+struct HirProgram { bindings: Vec<ConstBinding>, runtime: Vec<HirExpr>, result: HirExpr }
 
 fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExpr, Error> {
     let kind = match e {
@@ -133,8 +138,13 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
             let (binding,b) = bindings.iter().enumerate().find(|(_,b)| b.name == *name)
                 .ok_or(Error::UnknownName)?;
             if b.ty != ScalarType::I64 { return Err(Error::Unsupported); }
-            HirKind::Constant { binding, value:b.value }
+            match b.value {
+                BindingValue::Const(value)=>HirKind::Constant { binding, value },
+                BindingValue::Runtime(slot) if !in_const=>HirKind::Runtime { binding, slot },
+                BindingValue::Runtime(_)=>return Err(Error::Unsupported),
+            }
         }
+        Expr::Local(_) | Expr::Block(_,_) => return Err(Error::Syntax),
         Expr::Binary(op,a,b) => {
             // The initial constexpr profile excludes named call syntax.
             if in_const && matches!(op,Op::Rem | Op::Mod) { return Err(Error::Unsupported); }
@@ -154,8 +164,13 @@ fn erase_hir(e:&HirExpr,bindings:&[ConstBinding])->Result<Expr,Error> {
         HirKind::Literal(n)=>Expr::Int(*n),
         HirKind::Constant{binding,value}=>{
             let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
-            if b.ty!=e.ty || b.value!=*value { return Err(Error::Syntax); }
+            if b.ty!=e.ty || b.value!=BindingValue::Const(*value) { return Err(Error::Syntax); }
             Expr::Int(*value)
+        }
+        HirKind::Runtime{binding,slot}=>{
+            let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
+            if b.ty!=e.ty || b.value!=BindingValue::Runtime(*slot) { return Err(Error::Syntax); }
+            Expr::Local(*slot)
         }
         HirKind::Checked(op,a,b)=>Expr::Binary(*op,
             Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
@@ -166,9 +181,12 @@ fn parse_hir(source:&str)->Result<HirProgram,Error> {
     let mut p=Parser {tokens:lex(source)?,at:0};
     for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{')] { p.require(t)?; }
     let mut bindings: Vec<ConstBinding>=Vec::new();
+    let mut runtime=Vec::new();
     loop {
-        if p.take(Token::Word("const")) { p.require(Token::Word("int"))?; }
-        else if !p.take(Token::Word("int")) { break; }
+        let is_const = if p.take(Token::Word("const")) { p.require(Token::Word("int"))?; true }
+        else if p.take(Token::Word("int")) { true }
+        else if p.take(Token::Word("val")) { p.take(Token::Word("int")); false }
+        else { break; };
         let name=match p.tokens.get(p.at) {
             Some(Token::Word(s)) if !reserved(s)=>(*s).to_owned(),
             _=>return Err(Error::Syntax),
@@ -178,13 +196,19 @@ fn parse_hir(source:&str)->Result<HirProgram,Error> {
         p.require(Token::Punct(b'='))?;
         let init=p.expr(0)?;
         p.require(Token::Punct(b';'))?;
-        let typed=resolve(&init,&bindings,true)?;
-        let resolved=erase_hir(&typed,&bindings)?;
-        let value=evaluate(&resolved).map_err(|e|match e {
-            Error::Overflow=>Error::ConstOverflow,
-            Error::DivisionByZero=>Error::ConstDivisionByZero,
-            other=>other,
-        })?;
+        let typed=resolve(&init,&bindings,is_const)?;
+        let value=if is_const {
+            let resolved=erase_hir(&typed,&bindings)?;
+            BindingValue::Const(evaluate(&resolved).map_err(|e|match e {
+                Error::Overflow=>Error::ConstOverflow,
+                Error::DivisionByZero=>Error::ConstDivisionByZero,
+                other=>other,
+            })?)
+        } else {
+            let slot=runtime.len();
+            runtime.push(typed);
+            BindingValue::Runtime(slot)
+        };
         bindings.push(ConstBinding{name,ty:ScalarType::I64,value});
     }
     p.require(Token::Word("return"))?;
@@ -193,21 +217,35 @@ fn parse_hir(source:&str)->Result<HirProgram,Error> {
     p.require(Token::Punct(b'}'))?;
     if p.at!=p.tokens.len() { return Err(Error::Unsupported); }
     let result=resolve(&result,&bindings,false)?;
-    Ok(HirProgram{bindings,result})
+    Ok(HirProgram{bindings,runtime,result})
 }
 
 pub fn parse(source:&str)->Result<Expr,Error> {
     let program=parse_hir(source)?;
-    erase_hir(&program.result,&program.bindings)
+    let result=erase_hir(&program.result,&program.bindings)?;
+    if program.runtime.is_empty() { return Ok(result); }
+    let initializers=program.runtime.iter().map(|e|erase_hir(e,&program.bindings))
+        .collect::<Result<Vec<_>,_>>()?;
+    Ok(Expr::Block(initializers,Box::new(result)))
 }
 // Independent wide-integer evaluator: not a native execution substitute.
 pub fn evaluate(e: &Expr) -> Result<i64, Error> {
+    if let Expr::Block(initializers,result)=e {
+        let mut locals=Vec::new();
+        for init in initializers { locals.push(evaluate_local(init,&locals)?); }
+        return evaluate_local(result,&locals);
+    }
+    evaluate_local(e,&[])
+}
+fn evaluate_local(e:&Expr,locals:&[i64])->Result<i64,Error> {
     match e {
         Expr::Int(n) => Ok(*n),
         Expr::Name(_) => Err(Error::UnknownName),
+        Expr::Local(slot)=>locals.get(*slot).copied().ok_or(Error::UnknownName),
+        Expr::Block(_,_)=>Err(Error::Syntax),
         Expr::Binary(op, a, b) => {
-            let a = i128::from(evaluate(a)?);
-            let b = i128::from(evaluate(b)?);
+            let a = i128::from(evaluate_local(a,locals)?);
+            let b = i128::from(evaluate_local(b,locals)?);
             let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b, Op::Div => { if b == 0 { return Err(Error::DivisionByZero); } a / b },
                 Op::Rem => { if b == 0 { return Err(Error::DivisionByZero); } a % b },
                 Op::Mod => { if b == 0 { return Err(Error::DivisionByZero); } a.rem_euclid(b) } };
@@ -218,18 +256,28 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
 /// Checked stack MIR. An operation consumes two i64 values and may trap
 /// on overflow; there is exactly one successful result at termination.
 #[derive(Clone, Copy, Debug)]
-enum Inst { Const(i64), Checked(Op) }
+enum Inst { Const(i64), Checked(Op), Load(usize), Save(usize) }
 // Explicit straight-line SSA: instruction index is the unique i64 definition ID.
 // This profile deliberately permits only stack-compatible, single-use operands.
 #[derive(Clone, Copy, Debug)]
 enum Ssa { Const(i64), Binary { op: Op, lhs: usize, rhs: usize } }
 fn lower_ssa(e: &Expr, out: &mut Vec<Ssa>) -> Result<usize, Error> {
+    if let Expr::Block(initializers,result)=e {
+        let mut locals=Vec::new();
+        for init in initializers { locals.push(lower_local_ssa(init,out,&locals)?); }
+        return lower_local_ssa(result,out,&locals);
+    }
+    lower_local_ssa(e,out,&[])
+}
+fn lower_local_ssa(e:&Expr,out:&mut Vec<Ssa>,locals:&[usize])->Result<usize,Error> {
     let inst = match e {
         Expr::Int(n) => Ssa::Const(*n),
         Expr::Name(_) => return Err(Error::UnknownName),
+        Expr::Local(slot)=>return locals.get(*slot).copied().ok_or(Error::UnknownName),
+        Expr::Block(_,_)=>return Err(Error::Syntax),
         Expr::Binary(op,a,b) => {
-            let lhs = lower_ssa(a,out)?;
-            let rhs = lower_ssa(b,out)?;
+            let lhs = lower_local_ssa(a,out,locals)?;
+            let rhs = lower_local_ssa(b,out,locals)?;
             Ssa::Binary { op:*op,lhs,rhs }
         }
     };
@@ -282,15 +330,46 @@ mod ssa_tests {
         }}}
     }
 }
+// General straight-line SSA lowering: each definition has a unique immutable slot.
+fn ssa_to_slots(ssa:&[Ssa],result:usize)->Result<VerifiedMir,Error> {
+    if ssa.len()>MAX_TOKENS { return Err(Error::Limit); }
+    if result>=ssa.len() { return Err(Error::Syntax); }
+    let mut code=Vec::new();
+    for (id,inst) in ssa.iter().enumerate() {
+        match *inst {
+            Ssa::Const(n)=>code.push(Inst::Const(n)),
+            Ssa::Binary{op,lhs,rhs}=>{
+                if lhs>=id || rhs>=id { return Err(Error::Syntax); }
+                code.extend([Inst::Load(lhs),Inst::Load(rhs),Inst::Checked(op)]);
+            }
+        }
+        code.push(Inst::Save(id));
+    }
+    code.push(Inst::Load(result));
+    verify(code)
+}
 struct VerifiedMir(Vec<Inst>);
 fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
-    if code.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let uses_slots=code.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_)));
+    let limit=if uses_slots {4*MAX_TOKENS+1} else {MAX_TOKENS};
+    if code.len() > limit { return Err(Error::Limit); }
     let mut depth = 0usize;
+    let mut published=0usize;
     for inst in &code {
-        match inst {
-            Inst::Const(_) => { depth += 1; if depth > MAX_TOKENS { return Err(Error::Limit); } }
+        match *inst {
+            Inst::Const(_) => { depth += 1; }
             Inst::Checked(_) => { if depth < 2 { return Err(Error::Syntax); } depth -= 1; }
+            Inst::Load(slot)=>{
+                if slot>=published {return Err(Error::Syntax);}
+                depth+=1;
+            }
+            Inst::Save(slot)=>{
+                if depth!=1 || slot!=published || slot>=MAX_TOKENS {return Err(Error::Syntax);}
+                depth=0;
+                published+=1;
+            }
         }
+        if depth>MAX_TOKENS {return Err(Error::Limit);}
     }
     if depth != 1 { return Err(Error::Syntax); }
     Ok(VerifiedMir(code))
@@ -313,8 +392,23 @@ fn patch_forward32(code: &mut [u8], off: usize, target: usize) -> Result<(), Err
     Ok(())
 }
 fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
+    if mir.0.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_))) {
+        // Fixed bounded frame; RBP stays stable while operand pushes grow downward.
+        code.extend([0x48,0x81,0xec]);
+        code.extend(((MAX_TOKENS*8) as u32).to_le_bytes());
+        code.extend([0x48,0x89,0xe5]);
+    }
     for inst in &mir.0 {
         match inst {
+            Inst::Load(slot)=>{
+                code.extend([0x48,0x8b,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+                code.push(0x50);
+            }
+            Inst::Save(slot)=>{
+                code.extend([0x58,0x48,0x89,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+            }
             Inst::Const(n) => {
                 code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
                 code.push(0x50); // push operand
@@ -457,8 +551,10 @@ fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let mut zero_branches = Vec::new();
     let mut ssa = Vec::new();
     let result = lower_ssa(&e, &mut ssa)?;
-    let mir = ssa_to_stack(&ssa, result)?;
-    let mir = if folding {
+    let runtime=matches!(&e,Expr::Block(_,_));
+    let mir = if runtime {ssa_to_slots(&ssa,result)?} else {ssa_to_stack(&ssa,result)?};
+    // Runtime locals retain their execution path until effect-aware folding is implemented.
+    let mir = if folding && !runtime {
         fold_if_agreed(evaluate(&e), checked_ssa_value(&ssa,result), mir)?
     } else { mir };
     emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
@@ -639,9 +735,15 @@ mod ir_differential {
 
     fn eval_mir(mir: &VerifiedMir) -> Result<i64, Error> {
         let mut stack=Vec::new();
+        let mut slots=Vec::new();
         for inst in &mir.0 {
             match *inst {
                 Inst::Const(n)=>stack.push(n),
+                Inst::Load(slot)=>stack.push(*slots.get(slot).ok_or(Error::Syntax)?),
+                Inst::Save(slot)=>{
+                    if slot!=slots.len() {return Err(Error::Syntax);}
+                    slots.push(stack.pop().ok_or(Error::Syntax)?);
+                }
                 Inst::Checked(op)=>{
                     let b=stack.pop().ok_or(Error::Syntax)?;
                     let a=stack.pop().ok_or(Error::Syntax)?;
@@ -707,5 +809,28 @@ mod folding_policy_tests {
             (Ok(5),Err(Error::Overflow)),(Err(Error::DivisionByZero),Err(Error::DivisionByZero))] {
             assert_eq!(fold_if_agreed(a,b,baseline()).unwrap().0.len(),3);
         }
+    }
+}
+
+#[cfg(test)]
+mod reusable_ssa_tests {
+    use super::*;
+    #[test]
+    fn reusable_definitions_and_slot_checks() {
+        let code=[Ssa::Const(21),Ssa::Binary{op:Op::Add,lhs:0,rhs:0}];
+        assert!(ssa_to_slots(&code,1).is_ok());
+        assert_eq!(checked_ssa_value(&code,1),Ok(42));
+        assert!(ssa_to_slots(&[Ssa::Binary{op:Op::Add,lhs:0,rhs:0}],0).is_err());
+        assert!(verify(vec![Inst::Load(0)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(1),Inst::Load(1)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(0),Inst::Const(2),Inst::Save(0),Inst::Load(0)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(0),Inst::Load(0)]).is_ok());
+    }
+    #[test]
+    fn exhaustive_prior_definition_pairs() {
+        for lhs in 0..=4 { for rhs in 0..=4 { for result in 0..=4 {
+            let code=[Ssa::Const(8),Ssa::Const(3),Ssa::Binary{op:Op::Sub,lhs,rhs}];
+            assert_eq!(ssa_to_slots(&code,result).is_ok(),lhs<2 && rhs<2 && result<3);
+        }}}
     }
 }

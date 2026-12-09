@@ -96,3 +96,8 @@ jobs:
           z3 verification/const-order.smt2 > const-order.out
           printf 'unsat\nunsat\nunsat\nsat\nsat\n' > const-order.expected
           diff -u const-order.expected const-order.out
+      - name: Verify reusable SSA slot admission
+        run: |
+          z3 verification/val-slot-order.smt2 > val-slot.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > val-slot.expected
+          diff -u val-slot.expected val-slot.out

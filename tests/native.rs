@@ -318,9 +318,58 @@ fn typed_const_admission_and_values() {
         let s=format!("pub fnc main(): int {{ {body} }}");
         assert_eq!(compile(&s),Err(error));
     }
-    for body in ["val int a = 1; return a;","int a = 1; a = 2; return a;",
+    for body in ["let int a = 1; return a;","int a = 1; a = 2; return a;",
         "const mut int a = 1; return a;","const int a = foo(1); return a;"] {
         let s=format!("pub fnc main(): int {{ {body} }}");
         assert!(compile(&s).is_err());
     }
+}
+
+#[test]
+fn runtime_val_admission_and_eager_faults() {
+    for (body,expected) in [
+        ("val int x = 21; return x+x;",Ok(42)),
+        ("const int k = 2; val x = k+3; val int y = x*x; return x+y;",Ok(30)),
+        ("val int x = 1/0; return 42;",Err(Error::DivisionByZero)),
+        ("val int x = 9223372036854775807+1; return 0;",Err(Error::Overflow)),
+        ("val x = 1/0; val y = 9223372036854775807+1; return 0;",Err(Error::DivisionByZero)),
+        ("val x = 9223372036854775807+1; val y = 1/0; return 0;",Err(Error::Overflow)),
+    ] {
+        let s=format!("pub fnc main(): int {{ {body} }}");
+        assert_eq!(evaluate(&parse(&s).unwrap()),expected);
+        assert_eq!(compile(&s).unwrap(),atto_rust::compile_optimized(&s).unwrap());
+    }
+    for body in ["val x=x; return x;","val x=y; val y=2; return x;",
+        "val x=1; const int y=x; return y;","val x=1; val x=2; return x;",
+        "val x=1; x=2; return x;","val mut int x=1; return x;"] {
+        let s=format!("pub fnc main(): int {{ {body} }}");
+        assert!(compile(&s).is_err(),"{body}");
+    }
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn runtime_val_native_cases() {
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-val-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (i,(body,status,value)) in [
+        ("val x=21; return x+x;",0,42_i64),
+        ("val x=7; val y=x*x; return y-x;",0,42),
+        ("val x=1/0; return 42;",71,0),
+        ("val x=9223372036854775807+1; return 42;",70,0),
+        ("val x=1/0; val y=9223372036854775807+1; return 0;",71,0),
+        ("val x=9223372036854775807+1; val y=1/0; return 0;",70,0),
+        ("val x=-7; return Integer.mod(x,3);",0,2),
+        ("val x=9; val y=x; return y+x;",0,18),
+    ].into_iter().enumerate() {
+        let src=format!("pub fnc main(): int {{ {body} }}");
+        let path=dir.join(format!("guest-{i}"));
+        fs::write(&path,compile(&src).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        let out=Command::new(&path).output().unwrap();
+        assert_eq!(out.status.code(),Some(status),"{body}");
+        if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}
+        else {assert!(out.stdout.is_empty());}
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
