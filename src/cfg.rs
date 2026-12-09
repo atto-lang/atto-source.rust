@@ -266,6 +266,17 @@ fn edge_copies(blocks:&[Block],from:usize,to:usize,code:&mut Vec<u8>)->Result<()
     }
     Ok(())
 }
+// Decode the written rel32 independently and check the actual destination.
+fn verify_rel32(code:&[u8],off:usize,target:usize)->Result<(),Error>{
+    let end=off.checked_add(4).ok_or(Error::Limit)?;
+    let raw=code.get(off..end).ok_or(Error::Syntax)?;
+    let delta=i32::from_le_bytes(raw.try_into().map_err(|_|Error::Syntax)?);
+    let delta=usize::try_from(delta).map_err(|_|Error::Syntax)?;
+    let actual=end.checked_add(delta).ok_or(Error::Limit)?;
+    // All CFG block entries and exit have an explicit NOP boundary.
+    if actual!=target || code.get(actual)!=Some(&0x90) {return Err(Error::Syntax);}
+    Ok(())
+}
 fn jump(code:&mut Vec<u8>,fixups:&mut Vec<(usize,usize)>,target:usize){
     code.push(0xe9);fixups.push((code.len(),target));code.extend([0;4]);
 }
@@ -320,8 +331,10 @@ pub(super) fn emit_program(e:&Expr,code:&mut Vec<u8>,faults:&mut Vec<usize>,zero
         }
     }
     let exit=code.len();code.push(0x90);
-    for (off,to) in fixups {patch_forward32(code,off,offsets[to])?;}
-    for off in returns {patch_forward32(code,off,exit)?;}
+    for &(off,to) in &fixups {patch_forward32(code,off,offsets[to])?;}
+    for &off in &returns {patch_forward32(code,off,exit)?;}
+    for (off,to) in fixups {verify_rel32(code,off,offsets[to])?;}
+    for off in returns {verify_rel32(code,off,exit)?;}
     Ok(())
 }
 #[cfg(test)]
@@ -339,5 +352,110 @@ mod lowering_tests {
             assert!(blocks.len()>=4);assert!(verify(&blocks).is_ok());
             assert_eq!(super::super::evaluate(&e),Ok(42));
         }
+    }
+}
+
+#[cfg(test)]
+mod independent_cfg {
+    use super::*;
+    use super::super::arithmetic_reference::{checked,Operation,Fault};
+    #[derive(Clone,Copy)]
+    enum Data { Int(i64), Bool(bool) }
+    fn read(slots:&[Option<Data>],id:usize)->Result<Data,Error>{
+        slots.get(id).and_then(|x|*x).ok_or(Error::Syntax)
+    }
+    fn int(slots:&[Option<Data>],id:usize)->Result<i64,Error>{
+        match read(slots,id)? {Data::Int(v)=>Ok(v),_=>Err(Error::Syntax)}
+    }
+    fn apply(op:Op,a:i64,b:i64)->Result<i64,Error>{
+        let op=match op {Op::Add=>Operation::Add,Op::Sub=>Operation::Sub,
+            Op::Mul=>Operation::Mul,Op::Div=>Operation::Div,Op::Rem=>Operation::Rem,Op::Mod=>Operation::Mod};
+        checked(op,a,b).map_err(|f|match f {
+            Fault::Overflow=>Error::Overflow,Fault::DivisionByZero=>Error::DivisionByZero,
+        })
+    }
+    // Interpret actual verified CFG values, not emitted bytes. Phi reads
+    // are taken from a snapshot before any join definitions are published.
+    fn interpret(blocks:&[Block])->Result<i64,Error>{
+        verify(blocks)?;
+        let mut slots=[None::<Data>;MAX_TOKENS];
+        let mut pc=0usize;
+        let mut predecessor=None::<usize>;
+        for _ in 0..blocks.len(){
+            let b=blocks.get(pc).ok_or(Error::Syntax)?;
+            let before=slots;
+            for d in &b.defs{
+                let value=match d.value{
+                    Value::Literal(v)=>Data::Int(v),
+                    Value::Boolean(v)=>Data::Bool(v),
+                    Value::Arithmetic(op,a,b)=>Data::Int(apply(op,int(&slots,a)?,int(&slots,b)?)?),
+                    Value::Equal(a,b)=>Data::Bool(int(&slots,a)?==int(&slots,b)?),
+                    Value::Phi{edges,..}=>{
+                        let p=predecessor.ok_or(Error::Syntax)?;
+                        let (_,id)=edges.into_iter().find(|(pred,_)|*pred==p).ok_or(Error::Syntax)?;
+                        read(&before,id)?
+                    }
+                    _=>return Err(Error::Syntax),
+                };
+                let target=slots.get_mut(d.id).ok_or(Error::Syntax)?;
+                if target.is_some(){return Err(Error::Syntax);}
+                *target=Some(value);
+            }
+            let next=match b.term{
+                Term::Return(id)=>return int(&slots,id),
+                Term::Jump(t)=>t,
+                Term::Branch{condition,yes,no}=>match read(&slots,condition)? {
+                    Data::Bool(v)=>if v {yes}else{no},
+                    _=>return Err(Error::Syntax),
+                },
+            };
+            if next<=pc || next>=blocks.len(){return Err(Error::Syntax);}
+            predecessor=Some(pc);pc=next;
+        }
+        Err(Error::Limit)
+    }
+    fn bin(op:Op,a:i64,b:i64)->Expr{
+        Expr::Binary(op,Box::new(Expr::Int(a)),Box::new(Expr::Int(b)))
+    }
+    #[test]
+    fn exhaustive_selected_arm_correspondence(){
+        let xs=[i64::MIN,-1,0,1,i64::MAX];
+        let ops=[Op::Add,Op::Sub,Op::Mul,Op::Div,Op::Rem,Op::Mod];
+        let mut count=0;
+        for flag in [true,false]{for a in xs{for b in xs{for c in xs{
+            for left in ops{for right in ops{
+                let e=Expr::Select(Predicate::Bool(flag),Box::new(bin(left,a,b)),Box::new(bin(right,b,c)));
+                let blocks=Builder::new().program(&e).unwrap();
+                assert_eq!(interpret(&blocks),super::super::evaluate(&e));
+                count+=1;
+            }}
+        }}}}
+        assert_eq!(count,9000);
+    }
+    #[test]
+    fn nested_condition_and_runtime_fault_order(){
+        for s in [
+            "pub fnc main(): int { val x=if false then 1/0 else 21 fi; return x+x; }",
+            "pub fnc main(): int { val x=1/0; return if true then 42 else 0 fi; }",
+            "pub fnc main(): int { return if 1/0 eq 0 then 42 else 0 fi; }",
+            "pub fnc main(): int { return if (if true then 2 else 1/0 fi) eq 2 then 42 else 0 fi; }",
+            "pub fnc main(): int { val x=if true then 9223372036854775807+1 else 1/0 fi; return 42; }",
+        ]{
+            let e=super::super::parse(s).unwrap();
+            assert_eq!(interpret(&Builder::new().program(&e).unwrap()),super::super::evaluate(&e),"{s}");
+        }
+    }
+    #[test]
+    fn decoded_relocation_negative_controls(){
+        let mut code=vec![0x90;12];
+        patch_forward32(&mut code,1,9).unwrap();
+        assert!(verify_rel32(&code,1,9).is_ok());
+        assert!(verify_rel32(&code,1,10).is_err());
+        code[9]=0xcc;
+        assert!(verify_rel32(&code,1,9).is_err());
+        code[9]=0x90;
+        code[1..5].copy_from_slice(&(-1i32).to_le_bytes());
+        assert!(verify_rel32(&code,1,9).is_err());
+        assert!(verify_rel32(&code,usize::MAX,9).is_err());
     }
 }
