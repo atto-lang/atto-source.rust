@@ -250,3 +250,26 @@ pub mod arithmetic_reference {
         }
     }
 }
+
+#[cfg(test)]
+mod native_layout_tests {
+    use super::*;
+    fn u32_at(bytes: &[u8], n: usize) -> u32 { u32::from_le_bytes(bytes[n..n+4].try_into().unwrap()) }
+    fn u64_at(bytes: &[u8], n: usize) -> u64 { u64::from_le_bytes(bytes[n..n+8].try_into().unwrap()) }
+    #[test]
+    fn executable_layout_and_non_executable_stack() {
+        for expression in ["0","-9223372036854775808","2+3*4","9223372036854775807+1"] {
+            let bytes = compile(&format!("pub fnc main(): int {{ return {expression}; }}")).unwrap();
+            assert_eq!(&bytes[..7], b"\x7fELF\x02\x01\x01");
+            assert_eq!(u64_at(&bytes,24), 0x400000+176);
+            assert_eq!(u64_at(&bytes,32),64);
+            assert_eq!(u32_at(&bytes,64),1);
+            assert_eq!(u32_at(&bytes,68),5);
+            assert_eq!(u64_at(&bytes,96),bytes.len() as u64);
+            assert_eq!(u64_at(&bytes,104),bytes.len() as u64);
+            assert_eq!(u32_at(&bytes,120),0x6474e551);
+            assert_eq!(u32_at(&bytes,124),6);
+            assert_eq!(u64_at(&bytes,168),16);
+        }
+    }
+}
