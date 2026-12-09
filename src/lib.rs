@@ -155,6 +155,16 @@ fn patch_forward8(code: &mut [u8], off: usize) -> Result<(), Error> {
     *code.get_mut(off).ok_or(Error::Limit)? = displacement as u8;
     Ok(())
 }
+// Validate the entire relocation before changing any byte.
+fn patch_forward32(code: &mut [u8], off: usize, target: usize) -> Result<(), Error> {
+    let end = off.checked_add(4).ok_or(Error::Limit)?;
+    if target >= code.len() { return Err(Error::Limit); }
+    let distance = target.checked_sub(end).ok_or(Error::Limit)?;
+    let rel = i32::try_from(distance).map_err(|_| Error::Limit)?;
+    let slot = code.get_mut(off..end).ok_or(Error::Limit)?;
+    slot.copy_from_slice(&rel.to_le_bytes());
+    Ok(())
+}
 fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
     for inst in &mir.0 {
         match inst {
@@ -269,14 +279,8 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     code.extend([0xbf,70,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
     let zero = code.len();
     code.extend([0xbf,71,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
-    for off in zero_branches {
-        let rel = i32::try_from(zero - (off + 4)).map_err(|_| Error::Limit)?;
-        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
-    }
-    for off in branches {
-        let rel = i32::try_from(overflow - (off + 4)).map_err(|_| Error::Limit)?;
-        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
-    }
+    for off in zero_branches { patch_forward32(&mut code, off, zero)?; }
+    for off in branches { patch_forward32(&mut code, off, overflow)?; }
     const HEADER: usize = 64 + 2 * 56;
     const BASE: u64 = 0x400000;
     let size = (HEADER + code.len()) as u64;
@@ -374,5 +378,33 @@ mod admission_budget_tests {
         assert_eq!(patch_forward8(&mut invalid, 0), Err(Error::Limit));
         assert_eq!(invalid[0], 0);
         assert_eq!(patch_forward8(&mut invalid, usize::MAX), Err(Error::Limit));
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+    #[test]
+    fn forward32_is_exact_and_failure_atomic() {
+        for size in 5..=64 {
+            for off in 0..=size {
+                for target in 0..=size {
+                    let mut bytes = vec![0xa5; size];
+                    let before = bytes.clone();
+                    let result = patch_forward32(&mut bytes, off, target);
+                    let valid = off+4 <= target && target < size;
+                    assert_eq!(result.is_ok(), valid);
+                    if valid {
+                        assert_eq!(&bytes[..off], &before[..off]);
+                        assert_eq!(&bytes[off+4..], &before[off+4..]);
+                        let rel = i32::from_le_bytes(bytes[off..off+4].try_into().unwrap());
+                        assert_eq!(off+4+rel as usize,target);
+                    } else { assert_eq!(bytes,before); }
+                }
+            }
+        }
+        let mut bytes = [0xa5;8];
+        assert_eq!(patch_forward32(&mut bytes,usize::MAX,7),Err(Error::Limit));
+        assert_eq!(bytes,[0xa5;8]);
     }
 }
