@@ -126,3 +126,10 @@ jobs:
           z3 verification/cfg-progress.smt2 > cfg-progress.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > cfg-progress.expected
           diff -u cfg-progress.expected cfg-progress.out
+      - name: Execute conditional corpus through candidate CLI
+        run: |
+          python3 verification/conditional_corpus.py --self-test
+          python3 verification/conditional_corpus.py --list > conditional-corpus.json
+          git rev-parse HEAD HEAD^{tree}
+          sha256sum verification/conditional_corpus.py conditional-corpus.json target/release/attoc-rust
+          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust
