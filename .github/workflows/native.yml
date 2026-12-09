@@ -111,3 +111,8 @@ jobs:
           z3 verification/branch-selection.smt2 > branch-selection.out
           printf 'unsat\nunsat\nunsat\nsat\nsat\n' > branch-selection.expected
           diff -u branch-selection.expected branch-selection.out
+      - name: Verify abstract two-edge phi admission
+        run: |
+          z3 verification/phi-edge.smt2 > phi-edge.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > phi-edge.expected
+          diff -u phi-edge.expected phi-edge.out

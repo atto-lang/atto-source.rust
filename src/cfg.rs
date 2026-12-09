@@ -1,11 +1,12 @@
-//! Bounded forward-only CFG admission. No phi nodes, loops or native branches yet.
+//! Bounded forward-only CFG admission, including two-edge typed phi nodes.
+//! No loops or general native CFG emission yet.
 use super::{Error, Ssa, MAX_TOKENS};
 const MAX_BLOCKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty { I64, Bool }
 #[derive(Clone, Copy, Debug)]
-enum Value { Int, Bool, Checked(usize,usize), Equal(usize,usize) }
+enum Value { Int, Bool, Checked(usize,usize), Equal(usize,usize), Phi { ty:Ty, edges:[(usize,usize);2] } }
 #[derive(Clone, Copy, Debug)]
 struct Def { id:usize, value:Value }
 #[derive(Clone, Copy, Debug)]
@@ -54,10 +55,26 @@ fn verify(blocks:&[Block])->Result<(),Error> {
             } else if dom[block] & (1u64<<s.block)==0 {return Err(Error::Syntax);}
             Ok(())
         };
+        let mut ordinary_seen=false;
         for (position,d) in b.defs.iter().enumerate() {
             if count>=MAX_TOKENS || d.id>=MAX_TOKENS {return Err(Error::Limit);}
             if sites[d.id].is_some() {return Err(Error::Syntax);}
+            if !matches!(d.value,Value::Phi{..}) {ordinary_seen=true;}
             let ty=match d.value {
+                Value::Phi{ty,edges}=>{
+                    if ordinary_seen || incoming[block].len()!=2 {return Err(Error::Syntax);}
+                    let [(a,x),(b,y)]=edges;
+                    let p=incoming[block][0];
+                    let q=incoming[block][1];
+                    if !((a==p && b==q)||(a==q && b==p)) {return Err(Error::Syntax);}
+                    for (pred,id) in [(a,x),(b,y)] {
+                        let site=sites.get(id).and_then(|s|*s).ok_or(Error::Syntax)?;
+                        if site.ty!=ty || dom[pred] & (1u64<<site.block)==0 {
+                            return Err(Error::Syntax);
+                        }
+                    }
+                    ty
+                }
                 Value::Int=>Ty::I64,
                 Value::Bool=>Ty::Bool,
                 Value::Checked(a,b)|Value::Equal(a,b)=>{
@@ -123,5 +140,47 @@ mod tests {
         assert!(verify(&[]).is_err());
         assert!(verify(&(0..65).map(|_|Block{defs:vec![],term:Term::Return(0)}).collect::<Vec<_>>()).is_err());
         assert!(verify(&[Block{defs:vec![d(MAX_TOKENS,Value::Int)],term:Term::Return(0)}]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod phi_tests {
+    use super::*;
+    fn d(id:usize,value:Value)->Def {Def{id,value}}
+    fn graph(edges:[(usize,usize);2],ty:Ty)->Vec<Block>{
+        vec![
+            Block{defs:vec![d(0,Value::Int),d(1,Value::Bool)],term:Term::Branch{condition:1,yes:1,no:2}},
+            Block{defs:vec![d(2,Value::Int)],term:Term::Jump(3)},
+            Block{defs:vec![d(3,Value::Int)],term:Term::Jump(3)},
+            Block{defs:vec![d(4,Value::Phi{ty,edges})],term:Term::Return(4)},
+        ]
+    }
+    #[test]
+    fn exhaustive_two_edge_join_admission(){
+        let mut count=0;
+        for a in 0..=4 {for b in 0..=4 {for x in 0..=5 {for y in 0..=5 {
+            let available=|pred,id| id==0 || (pred==1 && id==2) || (pred==2 && id==3);
+            let expected=((a==1 && b==2)||(a==2 && b==1)) && available(a,x) && available(b,y);
+            assert_eq!(verify(&graph([(a,x),(b,y)],Ty::I64)).is_ok(),expected);
+            count+=1;
+        }}}}
+        assert_eq!(count,900);
+    }
+    #[test]
+    fn phi_prefix_and_type_controls(){
+        assert!(verify(&graph([(1,2),(2,3)],Ty::I64)).is_ok());
+        assert!(verify(&graph([(1,3),(2,2)],Ty::I64)).is_err());
+        assert!(verify(&graph([(1,1),(2,3)],Ty::I64)).is_err());
+        assert!(verify(&graph([(1,2),(2,3)],Ty::Bool)).is_err());
+        let mut g=graph([(1,2),(2,3)],Ty::I64);
+        g[3].defs.insert(0,d(5,Value::Int));
+        assert!(verify(&g).is_err());
+        let mut g=graph([(1,2),(2,3)],Ty::I64);
+        g[1].term=Term::Return(2);
+        assert!(verify(&g).is_err());
+        let mut g=graph([(1,2),(2,3)],Ty::I64);
+        g[3].defs.push(d(5,Value::Checked(4,0)));
+        g[3].term=Term::Return(5);
+        assert!(verify(&g).is_ok());
     }
 }
