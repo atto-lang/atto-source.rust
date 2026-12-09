@@ -11,3 +11,7 @@ Consolidation adds 484 host arithmetic comparisons, 2,047 bounded MIR shape comp
 ## Checked division candidate
 
 The next candidate adds signed truncating division and a distinct zero-divisor exit status. 199 differential guests plus 10 division order/fault-precedence guests are defined, not yet executed for the new candidate. The prior stage-0 receipt does not qualify this change. Named remainder/modulus and typed recoverable runtime errors are still unsupported. The fixture exit codes are not the canonical Atto error ABI.
+
+## Abstract division guard verification
+
+Local Z3 4.13.3.0 executed verification/division-guards.smt2: six UNSAT safety checks and three SAT weakened-rule/witness controls. Model Git blob 7a5a124650137b275e5d75a85a080ca9ec58ca9c. The model is QF_LIA over symbolic signed-i64 operands with explicit quotient magnitude lemmas. It establishes the abstract guard partition and quotient representability under those lemmas, not an end-to-end proof of generated x86 instructions, parser, actual quotient calculation or error propagation. No native CI is implied. The short forward branch now computes and range-checks its displacement instead of embedding a magic constant. Native execution remains required for this head.

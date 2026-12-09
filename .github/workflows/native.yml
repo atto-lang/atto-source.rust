@@ -30,3 +30,12 @@ jobs:
           ./guest > guest.out
           test "$(od -An -td8 guest.out | tr -d '[:space:]')" = 20
           test "$(wc -c < guest.out)" = 8
+      - name: Verify abstract division guard model
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 -version
+          z3 verification/division-guards.smt2 > division-proof.out
+          cat division-proof.out
+          printf 'unsat\nunsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\nsat\n' > division-proof.expected
+          diff -u division-proof.expected division-proof.out

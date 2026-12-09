@@ -134,7 +134,7 @@ fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
     if depth != 1 { return Err(Error::Syntax); }
     Ok(VerifiedMir(code))
 }
-fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) {
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
     for inst in &mir.0 {
         match inst {
             Inst::Const(n) => {
@@ -152,10 +152,13 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_b
                         code.extend([0x48,0x91,0x48,0x85,0xc9,0x0f,0x84]);
                         zero_branches.push(code.len()); code.extend([0;4]);
                         // Unless divisor is -1, signed quotient cannot overflow.
-                        code.extend([0x48,0x83,0xf9,0xff,0x75,19]);
+                        code.extend([0x48,0x83,0xf9,0xff,0x75,0]);
+                        let skip = code.len() - 1;
                         code.extend([0x48,0xba]); code.extend(i64::MIN.to_le_bytes());
                         code.extend([0x48,0x39,0xd0,0x0f,0x84]);
                         branches.push(code.len()); code.extend([0;4]);
+                        let displacement = i8::try_from(code.len() - (skip + 1)).map_err(|_| Error::Limit)?;
+                        code[skip] = displacement as u8;
                         // Sign-extend RAX into RDX:RAX; quotient in RAX.
                         code.extend([0x48,0x99,0x48,0xf7,0xf9,0x50]);
                         continue;
@@ -168,6 +171,7 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_b
         }
     }
     code.push(0x58); // sole verified result
+    Ok(())
 }
 #[cfg(test)]
 mod mir_tests {
@@ -207,7 +211,7 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let mut instructions = Vec::new();
     lower(&e, &mut instructions);
     let mir = verify(instructions)?;
-    emit(&mir, &mut code, &mut branches, &mut zero_branches);
+    emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
         0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
