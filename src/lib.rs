@@ -108,22 +108,73 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
         }
     }
 }
-fn emit(e: &Expr, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
+/// Checked stack MIR. An operation consumes two i64 values and may trap
+/// on overflow; there is exactly one successful result at termination.
+#[derive(Clone, Copy, Debug)]
+enum Inst { Const(i64), Checked(Op) }
+fn lower(e: &Expr, out: &mut Vec<Inst>) {
     match e {
-        Expr::Int(n) => { code.extend([0x48, 0xb8]); code.extend(n.to_le_bytes()); }
-        Expr::Binary(op, a, b) => {
-            emit(a, code, branches);
-            code.push(0x50); // push rax
-            emit(b, code, branches);
-            code.push(0x59); // pop rcx (left operand)
-            match op {
-                Op::Add => code.extend([0x48,0x01,0xc8]),
-                Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
-                Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+        Expr::Int(n) => out.push(Inst::Const(*n)),
+        Expr::Binary(op, a, b) => { lower(a,out); lower(b,out); out.push(Inst::Checked(*op)); }
+    }
+}
+struct VerifiedMir(Vec<Inst>);
+fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
+    if code.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let mut depth = 0usize;
+    for inst in &code {
+        match inst {
+            Inst::Const(_) => { depth += 1; if depth > MAX_TOKENS { return Err(Error::Limit); } }
+            Inst::Checked(_) => { if depth < 2 { return Err(Error::Syntax); } depth -= 1; }
+        }
+    }
+    if depth != 1 { return Err(Error::Syntax); }
+    Ok(VerifiedMir(code))
+}
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
+    for inst in &mir.0 {
+        match inst {
+            Inst::Const(n) => {
+                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
+                code.push(0x50); // push operand
             }
-            code.extend([0x0f,0x80]); // jo rel32
-            branches.push(code.len());
-            code.extend([0;4]);
+            Inst::Checked(op) => {
+                code.extend([0x58,0x59]); // pop right into rax, left into rcx
+                match op {
+                    Op::Add => code.extend([0x48,0x01,0xc8]),
+                    Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
+                    Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+                }
+                code.extend([0x0f,0x80]); // jo rel32, before publishing result
+                branches.push(code.len()); code.extend([0;4]);
+                code.push(0x50);
+            }
+        }
+    }
+    code.push(0x58); // sole verified result
+}
+#[cfg(test)]
+mod mir_tests {
+    use super::*;
+    #[test]
+    fn reject_malformed_mir() {
+        for code in [vec![],vec![Inst::Checked(Op::Add)],vec![Inst::Const(1),Inst::Const(2)],
+            vec![Inst::Const(1),Inst::Checked(Op::Sub)],vec![Inst::Const(0);MAX_TOKENS+1]] {
+            assert!(verify(code).is_err());
+        }
+        assert!(verify(vec![Inst::Const(1),Inst::Const(2),Inst::Checked(Op::Mul)]).is_ok());
+    }
+    #[test]
+    fn verify_all_small_instruction_shapes() {
+        for len in 0..=10 {
+            for bits in 0..(1usize << len) {
+                let mut depth=0i32; let mut valid=true; let mut code=Vec::new();
+                for i in 0..len {
+                    if bits & (1<<i)==0 { depth+=1; code.push(Inst::Const(0)); }
+                    else { if depth<2 { valid=false; } depth-=1; code.push(Inst::Checked(Op::Add)); }
+                }
+                assert_eq!(verify(code).is_ok(),valid && depth==1);
+            }
         }
     }
 }
@@ -136,7 +187,10 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
-    emit(&e, &mut code, &mut branches);
+    let mut instructions = Vec::new();
+    lower(&e, &mut instructions);
+    let mir = verify(instructions)?;
+    emit(&mir, &mut code, &mut branches);
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
         0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);

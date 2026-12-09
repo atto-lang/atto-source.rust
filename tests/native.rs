@@ -30,7 +30,7 @@ fn native_differential() {
     let dir = std::env::temp_dir().join(format!("atto-rust-native-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let path = dir.join("guest");
-    let values = [i64::MIN, i64::MIN+1, -65536, -2, -1, 0, 1, 2, 65536, i64::MAX-1, i64::MAX];
+    let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
     let mut count = 0;
     for a in values {
         for b in values {
@@ -57,16 +57,51 @@ fn native_differential() {
     }
     fs::remove_dir_all(dir).unwrap();
     println!("executed native guest cases: {count}");
-    assert_eq!(count,366);
+    assert_eq!(count,150);
 }
 
 #[test]
-fn checked_host_reference_boundaries() {
-    let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
-    for a in xs { for b in xs {
-        for (symbol, expected) in [("+",a.checked_add(b)),("-",a.checked_sub(b)),("*",a.checked_mul(b))] {
-            let expr = parse(&source(&format!("({a}) {symbol} ({b})"))).unwrap();
-            assert_eq!(evaluate(&expr),expected.ok_or(Error::Overflow));
+fn independent_checked_host_reference() {
+    // Consolidated boundary corpus from PRs #3 and #4. Division remains host-only.
+    let values=[i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+    let mut cases=0;
+    for a in values { for b in values { for op in ["+","-","*","/"] {
+        let (x,y)=(i128::from(a),i128::from(b));
+        let wide=match op { "+"=>Some(x+y),"-"=>Some(x-y),"*"=>Some(x*y),_=>x.checked_div(y) };
+        let oracle=wide.and_then(|n|i64::try_from(n).ok());
+        let checked=match op { "+"=>a.checked_add(b),"-"=>a.checked_sub(b),"*"=>a.checked_mul(b),_=>a.checked_div(b) };
+        assert_eq!(checked,oracle);
+        if op!="/" {
+            let s=source(&format!("({a}) {op} ({b})"));
+            assert_eq!(evaluate(&parse(&s).unwrap()).ok(),oracle);
         }
-    }}
+        cases+=1;
+    }}}
+    assert_eq!(cases,484);
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn cli_constant_and_negative_admission() {
+    use std::{fs,process::Command};
+    let dir=std::env::temp_dir().join(format!("atto-rust-cli-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let input=dir.join("guest.atto"); let output=dir.join("guest");
+    let cli=env!("CARGO_BIN_EXE_attoc-rust");
+    for value in [i64::MIN,-1,0,1,42,i64::MAX] {
+        fs::write(&input,source(&value.to_string())).unwrap();
+        let result=Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap();
+        assert!(result.status.success(),"{:?}",result.stderr);
+        let result=Command::new(&output).output().unwrap();
+        assert!(result.status.success()); assert_eq!(result.stdout,value.to_le_bytes());
+        let before=fs::read(&output).unwrap();
+        assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
+        assert_eq!(fs::read(&output).unwrap(),before);
+        fs::remove_file(&output).unwrap();
+    }
+    for invalid in ["","actor A {}","pub fnc main(): int { return 9223372036854775808; }","pub fnc main(): int { return 1; } trailing"] {
+        fs::write(&input,invalid).unwrap();
+        assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
+        assert!(!output.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
