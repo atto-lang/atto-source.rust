@@ -57,3 +57,9 @@ jobs:
           cat mir-stack.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mir-stack.expected
           diff -u mir-stack.expected mir-stack.out
+      - name: Verify abstract forward relocation bounds
+        run: |
+          z3 verification/forward-relocation.smt2 > relocation.out
+          cat relocation.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > relocation.expected
+          diff -u relocation.expected relocation.out

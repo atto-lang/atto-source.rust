@@ -31,3 +31,7 @@ Cross-backend parity obligations: compare checked division fault identity, trunc
 ## Stack MIR invariant
 
 Local libz3 4.13.3.0 executed verification/mir-stack.smt2: four UNSAT and two SAT controls. Git blob d5ef8a1faf953470b1168691bee53092d188b1b9. Abstract one-step transition preserves nonnegative bounded depth, rejects underflow and rejects an over-budget push. Induction requires an initially empty stack and a separate final-depth-one check; this does not establish actual Rust verifier or generated machine-code correctness. Added CI gate; not executed in GitHub Actions. Shared obligation for all stack-based lowerings, not a cross-backend parity receipt.
+
+## Checked forward relocation
+
+Local libz3 4.13.3.0 executed verification/forward-relocation.smt2: 4 UNSAT and 2 SAT mutation controls. Exact model Git blob 72de5af1c2d4c2f32dcc99985464763c55b743b4. This QF_LIA model covers the admitted offset/target/displacement relation for 64-bit usize and signed rel32, not instruction decoding or actual Rust execution. The existing relocation regression enumerates 93,611 inputs, including usize::MAX, but has not executed on this head. Native CI remains required. For other direct native emitters, compare offset bounds, signed displacement reconstruction and failure atomicity as shared obligations; no other backend execution is implied.
