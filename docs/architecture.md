@@ -1,16 +1,27 @@
-# Assured native engine: staged architecture
+# Architecture and scope
 
-Fast and optimizing direct native tiers share typed, verified IR. Begin with Linux x86-64 ELF object emission, then AArch64. Use LLVM and Cranelift only as comparison peers, not required code generators. Separate optional JIT from sealed AOT. Rust host safety does not prove guest safety.
+Rapid AOT and optimizing AOT use independent direct code generation; optional JIT is separate. Cranelift and LLVM are differential comparators, not dependencies. Start with Linux x86-64; ARM64 follows.
 
-## Semantic indexing contract (design only)
-Export versioned, deterministic compiler facts to atto-index.rs: stable symbol identity plus revision, exact spans, imports/reexports, module/namespace resolution, typed call and pipeline edges, SSA def/use, ownership and heap scope, actor crossings, effects, exceptional successors, defer/recover and cleanup obligations. Track unresolved or unsupported facts explicitly; never infer a verified fact from parser admission. Include compiler/source/spec/schema pins and fact completeness. Use transactional generation publication and invalidate private body changes locally even when public ABI is unchanged; invalidate dependents when consumed interfaces, effects, inlining or proof dependencies change.
+Source -> typed HIR -> verified MIR -> machine IR -> native emission. Use safe Rust by default; isolate and audit any unsafe boundary. Sealed AOT has no runtime compiler, interpreter or fallback. Zero guest tracing GC and process zero-GC are separate evidence gates.
+
+Fast and optimizing native tiers share typed, verified IR. The baseline tier prioritizes compilation latency; the optimizing tier must validate transformations against the same semantics. Linux x86-64 ELF object emission comes first, then AArch64. Sealed AOT never falls back to JIT; optional JIT is a separate profile.
+
+## Agent-first semantic index
+
+Export versioned compiler facts to atto-index.rs: stable symbol identity plus revision, symbols, exact spans, resolved imports and reexports, module/namespace resolution, typed call and pipeline edges, SSA def-use, ownership and heap scope, actor heap crossings, effects, normal and exceptional CFG edges, defer/recover cleanup, ABI fingerprints, proof references and feature status. Never present syntax-only facts as verified, and never infer a verified fact from parser admission. Recompute changed local bodies even when public interfaces are stable; invalidate transitive dependents when their consumed facts change. Include source/compiler/spec/schema identity and explicit incomplete states. Use transactional generation publication. The index is not a compiler authority.
 
 Agent queries: resolve_symbol, actor_crossing_audit, pipeline_slice, impact_and_parity_slice. Distinguish normal, recoverable error and panic paths. Throw/raise must be handled or propagated to a statically verified handler; panic follows its separate contract. Indexing is not a substitute for verification.
 
-## Milestones
-0: checked scalar host reference, bounded parser, typed IR, direct native object emission, positive/negative native guests.
-1: calls, modules, pipelines, error paths, optimization, incremental interface fingerprints and clean-build equivalence.
-2: ownership and lifetime verification, actor isolation, cancellation, mailbox linearizability and exactly-once cleanup.
-3: parallel compilation, optional JIT, additional targets and translation validation.
+## Verification
 
-Use Rust tests, Kani bounded proofs, Loom modeled concurrency and independently checked SMT obligations. Record proof scope and negative controls. No unsupported feature is silently admitted. No claims of full AOT or zero GC before evidence.
+Host Rust safety does not establish guest memory safety. Track checked arithmetic, ownership conservation, cleanup on every exit, actor quota and generation invariants, mailbox linearizability and unsafe obligations. Require executed exact-head guest receipts and negative controls; distinguish passed, failed, unsupported and not executed. Use Rust tests, Kani bounded proofs, Loom modeled concurrency and independently checked SMT obligations. Record proof scope and negative controls. No unsupported feature is silently admitted. No claims of full AOT or zero GC before evidence.
+
+## Milestones
+
+0. Checked scalar host reference, bounded parser, typed IR, direct x86-64 native object emission, positive/negative native guests.
+1. Typed CFG, calls, modules, namespaces, pipelines, error cleanup, optimization, incremental interface fingerprints and clean-build equivalence.
+2. Ownership, lifetime and actor heap isolation with bounded mailboxes, cancellation, mailbox linearizability and exactly-once cleanup.
+3. Parallel compilation, optional JIT, translation validation and broader parity.
+4. AArch64, supervision and deployment profiles.
+
+All milestones beyond the bootstrap are not executed. No claims of full AOT or zero GC before evidence.

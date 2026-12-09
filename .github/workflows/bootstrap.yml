@@ -12,10 +12,11 @@ jobs:
       - run: cargo test --locked --all-targets
       - run: cargo build --locked
       - run: |
-          target/debug/atto-rust --version
-          target/debug/atto-rust --help
+          target/debug/atto-rust-stage0 --version
+          target/debug/atto-rust-stage0 --help
+          printf 'actor A {}' > unsupported.atto
           set +e
-          target/debug/atto-rust unsupported.atto
+          target/debug/atto-rust-stage0 unsupported.atto
           status=$?
           set -e
           test "$status" -eq 2
