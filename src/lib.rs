@@ -216,3 +216,37 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     elf.extend(code);
     Ok(elf)
 }
+
+/// Independent host arithmetic oracle, including division fault distinction.
+/// This API does not admit division in the source compiler.
+pub mod arithmetic_reference {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Operation { Add, Sub, Mul, Div }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Fault { Overflow, DivisionByZero }
+    pub fn checked(op: Operation, a: i64, b: i64) -> Result<i64, Fault> {
+        if op == Operation::Div && b == 0 { return Err(Fault::DivisionByZero); }
+        match op {
+            Operation::Add => a.checked_add(b), Operation::Sub => a.checked_sub(b),
+            Operation::Mul => a.checked_mul(b), Operation::Div => a.checked_div(b),
+        }.ok_or(Fault::Overflow)
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        #[test]
+        fn widened_oracle_and_fault_identity() {
+            let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div] {
+                let (x,y) = (i128::from(a),i128::from(b));
+                let expected = if op == Operation::Div && b == 0 { Err(Fault::DivisionByZero) } else {
+                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y };
+                    i64::try_from(z).map_err(|_| Fault::Overflow)
+                };
+                assert_eq!(checked(op,a,b),expected);
+            }}}
+            assert_eq!(checked(Operation::Div,i64::MIN,-1),Err(Fault::Overflow));
+            assert_eq!(checked(Operation::Div,0,0),Err(Fault::DivisionByZero));
+        }
+    }
+}
