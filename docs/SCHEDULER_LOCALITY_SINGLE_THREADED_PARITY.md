@@ -22,3 +22,7 @@ Track shared fixtures and receipts in https://github.com/atto-lang/atto-platform
 ## Abstract single-space lease proof
 
 Locally executed `z3 verification/single-space-lease.smt2` semantics via libz3 4.13.3.0: 4 UNSAT safety checks, 2 SAT mutation controls. Exact proof blob e1ec7f7ab4de811ec6f495e47710285f7853e7b0. Model assumptions: two carriers, serialized atomic requests, generation advances without wrap, one owner identifier. Checks admission exclusion, admitted ownership, rejection of stale/wrong-owner release, generation advancement on release. This is not a proof of a real scheduler, atomic implementation, progress, wrap handling or alias resolution. Implement CAS/lock linearization, fail-closed generation exhaustion and cancellation cleanup before claiming implementation parity. Use this model as a shared parity obligation with the other native backends; their runtime execution remains untested here.
+
+## Finite generation exhaustion
+
+Local libz3 4.13.3.0 executed verification/lease-exhaustion.smt2: four UNSAT safety obligations and two SAT mutation controls; exact model blob ebb85656d2b8a52aa6bb33fcf7478bc56832885d. At maximum u64 generation, reject new admission permanently; release cannot wrap the counter or restore an old ticket. Model is a serialized abstract transition, not a scheduler implementation. Both scheduler models now have a dedicated CI gate; GitHub execution remains unverified. Require equivalent boundary behavior from other backends without claiming their tests passed.
