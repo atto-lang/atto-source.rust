@@ -63,3 +63,9 @@ jobs:
           cat relocation.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > relocation.expected
           diff -u relocation.expected relocation.out
+      - name: Verify signed addition and subtraction overflow flags
+        run: |
+          z3 verification/add-sub-overflow.smt2 > add-sub.out
+          cat add-sub.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > add-sub.expected
+          diff -u add-sub.expected add-sub.out

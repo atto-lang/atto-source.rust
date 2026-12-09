@@ -35,3 +35,9 @@ Local libz3 4.13.3.0 executed verification/mir-stack.smt2: four UNSAT and two SA
 ## Checked forward relocation
 
 Local libz3 4.13.3.0 executed verification/forward-relocation.smt2: 4 UNSAT and 2 SAT mutation controls. Exact model Git blob 72de5af1c2d4c2f32dcc99985464763c55b743b4. This QF_LIA model covers the admitted offset/target/displacement relation for 64-bit usize and signed rel32, not instruction decoding or actual Rust execution. The existing relocation regression enumerates 93,611 inputs, including usize::MAX, but has not executed on this head. Native CI remains required. For other direct native emitters, compare offset bounds, signed displacement reconstruction and failure atomicity as shared obligations; no other backend execution is implied.
+
+## Signed addition/subtraction flags
+
+Local libz3 4.13.3.0 returned 4 UNSAT and 2 SAT on the QF_BV model verification/add-sub-overflow.smt2 (Git blob 638effc4fcc73908341f0bfddd3849e42b79c4a4). Sign-based overflow predicates agree with widened 65-bit arithmetic for every pair of 64-bit inputs. The two SAT controls expose an incorrect subtraction sign rule and omitted overflow checks. This is a mathematical flag model, not a proof of x86 instruction encoding, flag lifetime, actual Rust or generated guest execution. Added exact solver CI gate. Shared parity obligation: all backends must report checked signed add/sub overflow distinctly, including operand ordering; no other backend tested here.
+
+Added host-reference comparisons for remainder/modulus using checked Rust operations, including explicit zero and MIN/-1 handling; not executed in Rust CI.

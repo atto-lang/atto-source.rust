@@ -302,14 +302,16 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
 /// Independent of the source compiler's lowering.
 pub mod arithmetic_reference {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Operation { Add, Sub, Mul, Div }
+    pub enum Operation { Add, Sub, Mul, Div, Rem, Mod }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Fault { Overflow, DivisionByZero }
     pub fn checked(op: Operation, a: i64, b: i64) -> Result<i64, Fault> {
-        if op == Operation::Div && b == 0 { return Err(Fault::DivisionByZero); }
+        if matches!(op, Operation::Div | Operation::Rem | Operation::Mod) && b == 0 { return Err(Fault::DivisionByZero); }
+        if matches!(op, Operation::Rem | Operation::Mod) && b == -1 { return Ok(0); }
         match op {
             Operation::Add => a.checked_add(b), Operation::Sub => a.checked_sub(b),
             Operation::Mul => a.checked_mul(b), Operation::Div => a.checked_div(b),
+            Operation::Rem => a.checked_rem(b), Operation::Mod => a.checked_rem_euclid(b),
         }.ok_or(Fault::Overflow)
     }
     #[cfg(test)]
@@ -318,10 +320,10 @@ pub mod arithmetic_reference {
         #[test]
         fn widened_oracle_and_fault_identity() {
             let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
-            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div] {
+            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div,Operation::Rem,Operation::Mod] {
                 let (x,y) = (i128::from(a),i128::from(b));
-                let expected = if op == Operation::Div && b == 0 { Err(Fault::DivisionByZero) } else {
-                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y };
+                let expected = if matches!(op, Operation::Div | Operation::Rem | Operation::Mod) && b == 0 { Err(Fault::DivisionByZero) } else {
+                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y,Operation::Rem=>x%y,Operation::Mod=>x.rem_euclid(y) };
                     i64::try_from(z).map_err(|_| Fault::Overflow)
                 };
                 assert_eq!(checked(op,a,b),expected);
