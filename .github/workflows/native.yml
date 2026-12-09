@@ -75,3 +75,8 @@ jobs:
           cat mul-fit.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mul-fit.expected
           diff -u mul-fit.expected mul-fit.out
+      - name: Verify straight-line SSA admission model
+        run: |
+          z3 verification/ssa-order.smt2 > ssa-order.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > ssa-order.expected
+          diff -u ssa-order.expected ssa-order.out

@@ -129,10 +129,66 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
 /// on overflow; there is exactly one successful result at termination.
 #[derive(Clone, Copy, Debug)]
 enum Inst { Const(i64), Checked(Op) }
-fn lower(e: &Expr, out: &mut Vec<Inst>) {
-    match e {
-        Expr::Int(n) => out.push(Inst::Const(*n)),
-        Expr::Binary(op, a, b) => { lower(a,out); lower(b,out); out.push(Inst::Checked(*op)); }
+// Explicit straight-line SSA: instruction index is the unique i64 definition ID.
+// This profile deliberately permits only stack-compatible, single-use operands.
+#[derive(Clone, Copy, Debug)]
+enum Ssa { Const(i64), Binary { op: Op, lhs: usize, rhs: usize } }
+fn lower_ssa(e: &Expr, out: &mut Vec<Ssa>) -> Result<usize, Error> {
+    let inst = match e {
+        Expr::Int(n) => Ssa::Const(*n),
+        Expr::Binary(op,a,b) => {
+            let lhs = lower_ssa(a,out)?;
+            let rhs = lower_ssa(b,out)?;
+            Ssa::Binary { op:*op,lhs,rhs }
+        }
+    };
+    if out.len() >= MAX_TOKENS { return Err(Error::Limit); }
+    let id = out.len();
+    out.push(inst);
+    Ok(id)
+}
+fn ssa_to_stack(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
+    if ssa.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let mut stack = Vec::new();
+    let mut code = Vec::new();
+    for (id,inst) in ssa.iter().enumerate() {
+        match *inst {
+            Ssa::Const(n) => code.push(Inst::Const(n)),
+            Ssa::Binary { op,lhs,rhs } => {
+                if lhs >= id || rhs >= id || lhs == rhs { return Err(Error::Syntax); }
+                if stack.pop() != Some(rhs) || stack.pop() != Some(lhs) { return Err(Error::Syntax); }
+                code.push(Inst::Checked(op));
+            }
+        }
+        stack.push(id);
+    }
+    if stack.as_slice() != [result] { return Err(Error::Syntax); }
+    verify(code)
+}
+#[cfg(test)]
+mod ssa_tests {
+    use super::*;
+    fn sub(lhs:usize,rhs:usize)->Ssa { Ssa::Binary {op:Op::Sub,lhs,rhs} }
+    #[test]
+    fn explicit_definition_order_and_fault_order() {
+        assert!(ssa_to_stack(&[Ssa::Const(8),Ssa::Const(3),sub(0,1)],2).is_ok());
+        for code in [
+            vec![sub(0,1)], // self / forward reference
+            vec![Ssa::Const(8),Ssa::Const(3),sub(1,0)], // reversed order
+            vec![Ssa::Const(8),Ssa::Const(3),sub(0,0)], // duplicate use
+            vec![Ssa::Const(8),Ssa::Const(3),sub(0,1),Ssa::Const(9),sub(0,3)], // consumed value
+            vec![Ssa::Const(8),Ssa::Const(3)], // extra live result
+        ] { assert!(ssa_to_stack(&code,code.len()-1).is_err()); }
+        assert!(ssa_to_stack(&[Ssa::Const(1)],1).is_err());
+        assert!(ssa_to_stack(&[],0).is_err());
+        assert!(ssa_to_stack(&vec![Ssa::Const(0);MAX_TOKENS+1],0).is_err());
+    }
+    #[test]
+    fn exhaust_single_binary_operand_pairs() {
+        for lhs in 0..=4 { for rhs in 0..=4 { for result in 0..=4 {
+            let code=[Ssa::Const(8),Ssa::Const(3),sub(lhs,rhs)];
+            assert_eq!(ssa_to_stack(&code,result).is_ok(),lhs==0 && rhs==1 && result==2);
+        }}}
     }
 }
 struct VerifiedMir(Vec<Inst>);
@@ -268,9 +324,9 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let mut code = Vec::new();
     let mut branches = Vec::new();
     let mut zero_branches = Vec::new();
-    let mut instructions = Vec::new();
-    lower(&e, &mut instructions);
-    let mir = verify(instructions)?;
+    let mut ssa = Vec::new();
+    let result = lower_ssa(&e, &mut ssa)?;
+    let mir = ssa_to_stack(&ssa, result)?;
     emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,

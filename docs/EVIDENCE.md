@@ -47,3 +47,9 @@ Added host-reference comparisons for remainder/modulus using checked Rust operat
 Local libz3 4.13.3.0 actually returned 4 UNSAT and 2 SAT on verification/mul-fit.smt2, Git blob 49284eaa02e85fd4f27974e27736daf6398f0db4. This establishes the equivalence between sign extension, high-word overflow predicate and signed i64 range for an arbitrary 128-bit result; the exact operand multiplication checks are limited to 8-bit operands. This is not a 64-bit multiplier implementation proof, instruction proof or execution receipt.
 
 Added 360 planned nested native guest comparisons across all six checked arithmetic operations, both association directions and five boundary triples, using the independent checked Rust reference and exact fault identity. Also tests deterministic emitted bytes. These Rust and guest tests are NOT_EXECUTED. The corpus is suitable for normalized cross-backend comparison (value, overflow, division-by-zero), not evidence of cross-backend execution.
+
+## Straight-line scalar SSA admission
+
+Compiler now routes bounded scalar AST through explicit single-definition i64 IDs before checked stack MIR lowering. Rejects forward/self references, duplicate uses, consumed values, wrong operand order, extra live values, incorrect result IDs and excess instruction count. The 125 operand/result combinations and targeted rejection tests are defined but not executed in Rust. General CFG, phi nodes, reusable SSA values, register allocation and general typed HIR remain unsupported.
+
+Executed verification/ssa-order.smt2 locally via libz3 4.13.3.0: three UNSAT and two SAT. Exact local Git blob 3cd7bd3468734415124f1c8c64d77bf9781b7491. The abstract model assumes distinct increasing live stack IDs and checks ordered consumption; it is not a proof of the Rust implementation, CFG dominance or native lowering. No native guest execution or cross-backend parity claimed.
