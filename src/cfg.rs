@@ -1,12 +1,12 @@
 //! Bounded forward-only CFG admission, including two-edge typed phi nodes.
-//! No loops or general native CFG emission yet.
-use super::{Error, Ssa, MAX_TOKENS};
+//! No loops; native lowering is limited to bounded scalar DAGs.
+use super::{Error, Ssa, Expr, Predicate, Op, MAX_TOKENS, emit_checked, patch_forward32};
 const MAX_BLOCKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Ty { I64, Bool }
 #[derive(Clone, Copy, Debug)]
-enum Value { Int, Bool, Checked(usize,usize), Equal(usize,usize), Phi { ty:Ty, edges:[(usize,usize);2] } }
+enum Value { Int, Bool, Checked(usize,usize), Literal(i64), Boolean(bool), Arithmetic(Op,usize,usize), Equal(usize,usize), Phi { ty:Ty, edges:[(usize,usize);2] } }
 #[derive(Clone, Copy, Debug)]
 struct Def { id:usize, value:Value }
 #[derive(Clone, Copy, Debug)]
@@ -75,9 +75,9 @@ fn verify(blocks:&[Block])->Result<(),Error> {
                     }
                     ty
                 }
-                Value::Int=>Ty::I64,
-                Value::Bool=>Ty::Bool,
-                Value::Checked(a,b)|Value::Equal(a,b)=>{
+                Value::Int|Value::Literal(_)=>Ty::I64,
+                Value::Bool|Value::Boolean(_)=>Ty::Bool,
+                Value::Checked(a,b)|Value::Arithmetic(_,a,b)|Value::Equal(a,b)=>{
                     check(&sites,a,position,Ty::I64)?;
                     check(&sites,b,position,Ty::I64)?;
                     if matches!(d.value,Value::Equal(..)) {Ty::Bool} else {Ty::I64}
@@ -182,5 +182,162 @@ mod phi_tests {
         g[3].defs.push(d(5,Value::Checked(4,0)));
         g[3].term=Term::Return(5);
         assert!(verify(&g).is_ok());
+    }
+}
+
+pub(super) fn contains_selection(e:&Expr)->bool {
+    match e {
+        Expr::Select(..)=>true,
+        Expr::Binary(_,a,b)=>contains_selection(a)||contains_selection(b),
+        Expr::Block(xs,r)=>xs.iter().any(contains_selection)||contains_selection(r),
+        _=>false,
+    }
+}
+
+// Builder creates forward-only blocks; joins are allocated after both arms.
+struct Builder { blocks:Vec<Block>, current:usize, next:usize }
+impl Builder {
+    fn new()->Self {Self{blocks:vec![Block{defs:vec![],term:Term::Return(usize::MAX)}],current:0,next:0}}
+    fn block(&mut self)->Result<usize,Error>{
+        if self.blocks.len()>=MAX_BLOCKS {return Err(Error::Limit);}
+        let n=self.blocks.len();
+        self.blocks.push(Block{defs:vec![],term:Term::Return(usize::MAX)});
+        self.current=n; Ok(n)
+    }
+    fn def(&mut self,value:Value)->Result<usize,Error>{
+        if self.next>=MAX_TOKENS {return Err(Error::Limit);}
+        let id=self.next; self.next+=1;
+        self.blocks[self.current].defs.push(Def{id,value}); Ok(id)
+    }
+    fn expr(&mut self,e:&Expr,locals:&[usize])->Result<usize,Error>{
+        match e {
+            Expr::Int(v)=>self.def(Value::Literal(*v)),
+            Expr::Local(i)=>locals.get(*i).copied().ok_or(Error::UnknownName),
+            Expr::Binary(op,a,b)=>{
+                let a=self.expr(a,locals)?;let b=self.expr(b,locals)?;
+                self.def(Value::Arithmetic(*op,a,b))
+            }
+            Expr::Select(c,y,n)=>{
+                let condition=match c {
+                    Predicate::Bool(v)=>self.def(Value::Boolean(*v))?,
+                    Predicate::Equal(a,b)=>{
+                        let a=self.expr(a,locals)?;let b=self.expr(b,locals)?;
+                        self.def(Value::Equal(a,b))?
+                    }
+                };
+                let origin=self.current;
+                let yes=self.block()?;
+                let y=self.expr(y,locals)?; let yend=self.current;
+                let no=self.block()?;
+                let n=self.expr(n,locals)?;let nend=self.current;
+                let join=self.block()?;
+                self.blocks[origin].term=Term::Branch{condition,yes,no};
+                self.blocks[yend].term=Term::Jump(join);
+                self.blocks[nend].term=Term::Jump(join);
+                self.def(Value::Phi{ty:Ty::I64,edges:[(yend,y),(nend,n)]})
+            }
+            _=>Err(Error::Unsupported),
+        }
+    }
+    fn program(mut self,e:&Expr)->Result<Vec<Block>,Error>{
+        let mut locals=Vec::new();
+        let result=if let Expr::Block(xs,r)=e {
+            for x in xs {let value=self.expr(x,&locals)?;locals.push(value);}
+            self.expr(r,&locals)?
+        } else {self.expr(e,&locals)?};
+        self.blocks[self.current].term=Term::Return(result);
+        Ok(self.blocks)
+    }
+}
+fn slot(code:&mut Vec<u8>,id:usize,store:bool)->Result<(),Error>{
+    if id>=MAX_TOKENS {return Err(Error::Limit);}
+    code.extend([0x48,if store {0x89} else {0x8b},0x85]);
+    code.extend(((id*8) as u32).to_le_bytes());
+    Ok(())
+}
+// All destinations are fresh global SSA IDs; edge sources dominate the
+// predecessor. Thus sequential copies cannot clobber any source.
+fn edge_copies(blocks:&[Block],from:usize,to:usize,code:&mut Vec<u8>)->Result<(),Error>{
+    for d in &blocks[to].defs {
+        if let Value::Phi{edges,..}=d.value {
+            let (_,src)=edges.into_iter().find(|(p,_)|*p==from).ok_or(Error::Syntax)?;
+            slot(code,src,false)?;slot(code,d.id,true)?;
+        } else {break;}
+    }
+    Ok(())
+}
+fn jump(code:&mut Vec<u8>,fixups:&mut Vec<(usize,usize)>,target:usize){
+    code.push(0xe9);fixups.push((code.len(),target));code.extend([0;4]);
+}
+pub(super) fn emit_program(e:&Expr,code:&mut Vec<u8>,faults:&mut Vec<usize>,zero:&mut Vec<usize>)->Result<(),Error>{
+    let blocks=Builder::new().program(e)?;
+    verify(&blocks)?;
+    // This emitter handles phi edges from Jump terminators only. The builder
+    // always inserts those edges; reject any accidental critical edge.
+    for b in &blocks {
+        if let Term::Branch{yes,no,..}=b.term {
+            for t in [yes,no] {
+                if matches!(blocks[t].defs.first().map(|d|d.value),Some(Value::Phi{..})) {return Err(Error::Syntax);}
+            }
+        }
+    }
+    code.extend([0x48,0x81,0xec]);
+    code.extend(((MAX_TOKENS*8) as u32).to_le_bytes());
+    code.extend([0x48,0x89,0xe5]);
+    let mut offsets=Vec::new();let mut fixups=Vec::new();let mut returns=Vec::new();
+    for (i,b) in blocks.iter().enumerate(){
+        offsets.push(code.len());
+        code.push(0x90); // distinct instruction boundary even for an empty block
+        for d in &b.defs {
+            match d.value {
+                Value::Literal(v)=>{code.extend([0x48,0xb8]);code.extend(v.to_le_bytes());}
+                Value::Boolean(v)=>code.extend([0xb8,u8::from(v),0,0,0]),
+                Value::Arithmetic(op,a,b)=>{
+                    slot(code,a,false)?;code.push(0x50);
+                    slot(code,b,false)?;code.push(0x50);
+                    emit_checked(&op,code,faults,zero)?;code.push(0x58);
+                }
+                Value::Equal(a,b)=>{
+                    slot(code,a,false)?;code.push(0x50);
+                    slot(code,b,false)?;code.extend([0x59,0x48,0x39,0xc1,0x0f,0x94,0xc0,0x0f,0xb6,0xc0]);
+                }
+                Value::Phi{..}=>continue, // already populated on incoming edge
+                _=>return Err(Error::Syntax),
+            }
+            slot(code,d.id,true)?;
+        }
+        match b.term {
+            Term::Return(id)=>{
+                slot(code,id,false)?;
+                code.push(0xe9);returns.push(code.len());code.extend([0;4]);
+            }
+            Term::Jump(to)=>{edge_copies(&blocks,i,to,code)?;jump(code,&mut fixups,to);}
+            Term::Branch{condition,yes,no}=>{
+                slot(code,condition,false)?;code.extend([0x48,0x85,0xc0,0x0f,0x84]);
+                fixups.push((code.len(),no));code.extend([0;4]);
+                jump(code,&mut fixups,yes);
+            }
+        }
+    }
+    let exit=code.len();code.push(0x90);
+    for (off,to) in fixups {patch_forward32(code,off,offsets[to])?;}
+    for off in returns {patch_forward32(code,off,exit)?;}
+    Ok(())
+}
+#[cfg(test)]
+mod lowering_tests {
+    use super::*;
+    #[test]
+    fn nested_selection_and_runtime_binding_build_verified_cfg(){
+        for src in [
+            "pub fnc main(): int { return 2+(if true then 40 else 1/0 fi); }",
+            "pub fnc main(): int { val x=if false then 1/0 else 21 fi; return x+x; }",
+            "pub fnc main(): int { return if true then if false then 1 else 42 fi else 0 fi; }",
+        ] {
+            let e=super::super::parse(src).unwrap();
+            let blocks=Builder::new().program(&e).unwrap();
+            assert!(blocks.len()>=4);assert!(verify(&blocks).is_ok());
+            assert_eq!(super::super::evaluate(&e),Ok(42));
+        }
     }
 }

@@ -427,3 +427,31 @@ fn value_if_native_selected_arm() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn cfg_phi_native_runtime_bindings(){
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-cfg-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (i,(body,status,value)) in [
+        ("val x=if false then 1/0 else 21 fi; return x+x;",0,42_i64),
+        ("return 2+(if true then 40 else 1/0 fi);",0,42),
+        ("val x=21; return if x eq 21 then x+x else 1/0 fi;",0,42),
+        ("val x=if true then 1/0 else 21 fi; return 42;",71,0),
+        ("val x=if true then 9223372036854775807+1 else 21 fi; return 42;",70,0),
+        ("return (if true then 40 else 0 fi)+(if false then 1/0 else 2 fi);",0,42),
+        ("val x=if true then 40 else 1/0 fi; val y=if x eq 40 then 2 else 1/0 fi; return x+y;",0,42),
+        ("return if (if true then 2 else 1/0 fi) eq 2 then 42 else 0 fi;",0,42),
+    ].into_iter().enumerate(){
+        let src=format!("pub fnc main(): int {{ {body} }}");
+        let bytes=compile(&src).unwrap();
+        assert_eq!(bytes,atto_rust::compile_optimized(&src).unwrap());
+        let path=dir.join(format!("guest-{i}"));fs::write(&path,bytes).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        let out=Command::new(&path).output().unwrap();
+        assert_eq!(out.status.code(),Some(status),"{body}");
+        if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}else{assert!(out.stdout.is_empty());}
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -441,29 +441,7 @@ fn patch_forward32(code: &mut [u8], off: usize, target: usize) -> Result<(), Err
     slot.copy_from_slice(&rel.to_le_bytes());
     Ok(())
 }
-fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
-    if mir.0.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_))) {
-        // Fixed bounded frame; RBP stays stable while operand pushes grow downward.
-        code.extend([0x48,0x81,0xec]);
-        code.extend(((MAX_TOKENS*8) as u32).to_le_bytes());
-        code.extend([0x48,0x89,0xe5]);
-    }
-    for inst in &mir.0 {
-        match inst {
-            Inst::Load(slot)=>{
-                code.extend([0x48,0x8b,0x85]);
-                code.extend(((*slot*8) as u32).to_le_bytes());
-                code.push(0x50);
-            }
-            Inst::Save(slot)=>{
-                code.extend([0x58,0x48,0x89,0x85]);
-                code.extend(((*slot*8) as u32).to_le_bytes());
-            }
-            Inst::Const(n) => {
-                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
-                code.push(0x50); // push operand
-            }
-            Inst::Checked(op) => {
+fn emit_checked(op:&Op,code:&mut Vec<u8>,branches:&mut Vec<usize>,zero_branches:&mut Vec<usize>)->Result<(),Error> {
                 code.extend([0x58,0x59]); // pop right into rax, left into rcx
                 match op {
                     Op::Add => code.extend([0x48,0x01,0xc8]),
@@ -482,7 +460,7 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_b
                         patch_forward8(code, skip)?;
                         // Sign-extend RAX into RDX:RAX; quotient in RAX.
                         code.extend([0x48,0x99,0x48,0xf7,0xf9,0x50]);
-                        continue;
+                        return Ok(());
                     }
                     Op::Rem | Op::Mod => {
                         // RAX = dividend; RCX = divisor. Reject zero first.
@@ -512,13 +490,37 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_b
                             patch_forward8(code, nonnegative)?;
                         }
                         code.push(0x52); // publish RDX remainder
-                        continue;
+                        return Ok(());
                     }
                 }
                 code.extend([0x0f,0x80]); // jo rel32, before publishing result
                 branches.push(code.len()); code.extend([0;4]);
                 code.push(0x50);
+    Ok(())
+}
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
+    if mir.0.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_))) {
+        // Fixed bounded frame; RBP stays stable while operand pushes grow downward.
+        code.extend([0x48,0x81,0xec]);
+        code.extend(((MAX_TOKENS*8) as u32).to_le_bytes());
+        code.extend([0x48,0x89,0xe5]);
+    }
+    for inst in &mir.0 {
+        match inst {
+            Inst::Load(slot)=>{
+                code.extend([0x48,0x8b,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+                code.push(0x50);
             }
+            Inst::Save(slot)=>{
+                code.extend([0x58,0x48,0x89,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+            }
+            Inst::Const(n) => {
+                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
+                code.push(0x50); // push operand
+            }
+            Inst::Checked(op) => emit_checked(op,code,branches,zero_branches)?,
         }
     }
     code.push(0x58); // sole verified result
@@ -597,55 +599,13 @@ fn fold_if_agreed(original: Result<i64, Error>, candidate: Result<i64, Error>, b
 // Emit structured selections only as whole result/arm expressions; the
 // straight-line verifier continues to reject selections inside arithmetic or
 // runtime initializer blocks until general CFG lowering is available.
-fn emit_selection(e:&Expr,code:&mut Vec<u8>,branches:&mut Vec<usize>,zero:&mut Vec<usize>,budget:&mut usize)->Result<(),Error> {
-    *budget=budget.checked_add(1).ok_or(Error::Limit)?;
-    if *budget>MAX_TOKENS {return Err(Error::Limit);}
-    if let Expr::Select(condition,yes,no)=e {
-        match condition {
-            Predicate::Bool(v)=>{
-                code.extend([0xb8, u8::from(*v),0,0,0,0x48,0x85,0xc0]);
-            }
-            Predicate::Equal(a,b)=>{
-                // The left value is saved while the right is evaluated.
-                emit_selection(a,code,branches,zero,budget)?;
-                code.push(0x50);
-                emit_selection(b,code,branches,zero,budget)?;
-                code.extend([0x59,0x48,0x39,0xc1]); // compare left and right
-            }
-        }
-        // False when literal is zero or equality comparison is unequal.
-        let opcode=match condition {Predicate::Bool(_)=>0x84,Predicate::Equal(..)=>0x85};
-        code.extend([0x0f,opcode]);
-        let false_off=code.len();code.extend([0;4]);
-        emit_selection(yes,code,branches,zero,budget)?;
-        code.push(0xe9);
-        let join_off=code.len();code.extend([0;4]);
-        let false_target=code.len();
-        emit_selection(no,code,branches,zero,budget)?;
-        let join_target=code.len();
-        // Materialize a real in-buffer join instruction before patching.
-        code.push(0x90);
-        patch_forward32(code,false_off,false_target)?;
-        patch_forward32(code,join_off,join_target)?;
-        return Ok(());
-    }
-    let mut ssa=Vec::new();
-    let result=lower_ssa(e,&mut ssa)?;
-    cfg::validate_scalar(&ssa,result)?;
-    *budget=budget.checked_add(ssa.len()).ok_or(Error::Limit)?;
-    if *budget>MAX_TOKENS {return Err(Error::Limit);}
-    let mir=ssa_to_stack(&ssa,result)?;
-    emit(&mir,code,branches,zero)
-}
-
 fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
     let mut zero_branches = Vec::new();
-    if matches!(&e,Expr::Select(..)) {
-        let mut budget=0;
-        emit_selection(&e,&mut code,&mut branches,&mut zero_branches,&mut budget)?;
+    if cfg::contains_selection(&e) {
+        cfg::emit_program(&e,&mut code,&mut branches,&mut zero_branches)?;
     } else {
     let mut ssa = Vec::new();
     let result = lower_ssa(&e, &mut ssa)?;

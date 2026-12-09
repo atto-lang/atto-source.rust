@@ -116,3 +116,8 @@ jobs:
           z3 verification/phi-edge.smt2 > phi-edge.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > phi-edge.expected
           diff -u phi-edge.expected phi-edge.out
+      - name: Verify abstract SSA phi edge copies
+        run: |
+          z3 verification/phi-copy.smt2 > phi-copy.out
+          printf 'unsat\nunsat\nunsat\nsat\n' > phi-copy.expected
+          diff -u phi-copy.expected phi-copy.out
