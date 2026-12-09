@@ -10,6 +10,8 @@ Fast and optimizing native tiers share typed, verified IR. The baseline tier pri
 
 Export versioned compiler facts to atto-index.rs: stable symbol identity plus revision, symbols, exact spans, resolved imports and reexports, module/namespace resolution, typed call and pipeline edges, SSA def-use, ownership and heap scope, actor heap crossings, effects, normal and exceptional CFG edges, defer/recover cleanup, ABI fingerprints, proof references and feature status. Never present syntax-only facts as verified, and never infer a verified fact from parser admission. Recompute changed local bodies even when public interfaces are stable; invalidate transitive dependents when their consumed facts change. Include source/compiler/spec/schema identity and explicit incomplete states. Use transactional generation publication. The index is not a compiler authority.
 
+Reuse atto-index-facts-v1, `--index` and `--index-unit` after checking the actual producer schema. Emit exact resolved spans, binding IDs, call and value-flow edges, effects and coverage gaps. Future actor facts include heap boundaries, ownership transfer, suspension, cleanup and recovery. Never label inferred edges EXACT. The compiler owns facts; atto-index.rs owns SQLite, AQL, MCP and context retrieval. Invalidate dependents on semantic changes, including private body changes relevant to callers, not only signature changes. Compare incremental results to clean rebuilds.
+
 Agent queries: resolve_symbol, actor_crossing_audit, pipeline_slice, impact_and_parity_slice. Distinguish normal, recoverable error and panic paths. Throw/raise must be handled or propagated to a statically verified handler; panic follows its separate contract. Indexing is not a substitute for verification.
 
 ## Verification
