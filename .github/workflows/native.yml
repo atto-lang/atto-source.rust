@@ -91,3 +91,8 @@ jobs:
           z3 verification/fold-policy.smt2 > fold-policy.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fold-policy.expected
           diff -u fold-policy.expected fold-policy.out
+      - name: Verify abstract constant admission
+        run: |
+          z3 verification/const-order.smt2 > const-order.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > const-order.expected
+          diff -u const-order.expected const-order.out
