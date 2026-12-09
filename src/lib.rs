@@ -5,7 +5,7 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add, Sub, Mul, Div }
+pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
 #[derive(Debug)]
 pub enum Expr {
     Int(i64),
@@ -33,7 +33,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             i += 1;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*/".contains(&b[i]) {
+        } else if b"():{};+-*/.,".contains(&b[i]) {
             out.push(Token::Punct(b[i])); i += 1;
         } else { return Err(Error::Unsupported); }
         if out.len() > MAX_TOKENS { return Err(Error::Limit); }
@@ -54,6 +54,18 @@ impl<'a> Parser<'a> {
             let e = self.expr(depth + 1)?;
             self.require(Token::Punct(b')'))?;
             return Ok(e);
+        }
+        if self.take(Token::Word("Integer")) {
+            self.require(Token::Punct(b'.'))?;
+            let op = if self.take(Token::Word("rem")) { Op::Rem }
+                else if self.take(Token::Word("mod")) { Op::Mod }
+                else { return Err(Error::Unsupported); };
+            self.require(Token::Punct(b'('))?;
+            let a = self.expr(depth + 1)?;
+            self.require(Token::Punct(b','))?;
+            let b = self.expr(depth + 1)?;
+            self.require(Token::Punct(b')'))?;
+            return Ok(Expr::Binary(op, Box::new(a), Box::new(b)));
         }
         let negative = self.take(Token::Punct(b'-'));
         match self.tokens.get(self.at) {
@@ -89,7 +101,7 @@ impl<'a> Parser<'a> {
 }
 pub fn parse(source: &str) -> Result<Expr, Error> {
     let mut p = Parser { tokens: lex(source)?, at: 0 };
-    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return"].contains(w))) {
+    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return","Integer","rem","mod"].contains(w))) {
         return Err(Error::Unsupported);
     }
     for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{'),Token::Word("return")] { p.require(t)?; }
@@ -106,7 +118,9 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
         Expr::Binary(op, a, b) => {
             let a = i128::from(evaluate(a)?);
             let b = i128::from(evaluate(b)?);
-            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b, Op::Div => { if b == 0 { return Err(Error::DivisionByZero); } a / b } };
+            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b, Op::Div => { if b == 0 { return Err(Error::DivisionByZero); } a / b },
+                Op::Rem => { if b == 0 { return Err(Error::DivisionByZero); } a % b },
+                Op::Mod => { if b == 0 { return Err(Error::DivisionByZero); } a.rem_euclid(b) } };
             i64::try_from(n).map_err(|_| Error::Overflow)
         }
     }
@@ -134,6 +148,13 @@ fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
     if depth != 1 { return Err(Error::Syntax); }
     Ok(VerifiedMir(code))
 }
+// Patch only a forward short branch with a checked displacement.
+fn patch_forward8(code: &mut [u8], off: usize) -> Result<(), Error> {
+    let distance = code.len().checked_sub(off.checked_add(1).ok_or(Error::Limit)?).ok_or(Error::Limit)?;
+    let displacement = i8::try_from(distance).map_err(|_| Error::Limit)?;
+    *code.get_mut(off).ok_or(Error::Limit)? = displacement as u8;
+    Ok(())
+}
 fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
     for inst in &mir.0 {
         match inst {
@@ -157,10 +178,39 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_b
                         code.extend([0x48,0xba]); code.extend(i64::MIN.to_le_bytes());
                         code.extend([0x48,0x39,0xd0,0x0f,0x84]);
                         branches.push(code.len()); code.extend([0;4]);
-                        let displacement = i8::try_from(code.len() - (skip + 1)).map_err(|_| Error::Limit)?;
-                        code[skip] = displacement as u8;
+                        patch_forward8(code, skip)?;
                         // Sign-extend RAX into RDX:RAX; quotient in RAX.
                         code.extend([0x48,0x99,0x48,0xf7,0xf9,0x50]);
+                        continue;
+                    }
+                    Op::Rem | Op::Mod => {
+                        // RAX = dividend; RCX = divisor. Reject zero first.
+                        code.extend([0x48,0x91,0x48,0x85,0xc9,0x0f,0x84]);
+                        zero_branches.push(code.len()); code.extend([0;4]);
+                        // Any dividend modulo -1 is zero, even MIN. Bypass
+                        // signed division here to avoid its quotient overflow.
+                        code.extend([0x48,0x83,0xf9,0xff,0x75,0]);
+                        let nonunit = code.len()-1;
+                        code.extend([0x31,0xd2,0xeb,0]);
+                        let unit_done = code.len()-1;
+                        patch_forward8(code, nonunit)?;
+                        code.extend([0x48,0x99,0x48,0xf7,0xf9]);
+                        patch_forward8(code, unit_done)?;
+                        if matches!(op, Op::Mod) {
+                            // If remainder is negative, add |divisor| without
+                            // computing abs(MIN) in a signed register.
+                            code.extend([0x48,0x85,0xd2,0x79,0]);
+                            let nonnegative = code.len()-1;
+                            code.extend([0x48,0x85,0xc9,0x78,0]);
+                            let negative_divisor = code.len()-1;
+                            code.extend([0x48,0x01,0xca,0xeb,0]);
+                            let positive_done = code.len()-1;
+                            patch_forward8(code, negative_divisor)?;
+                            code.extend([0x48,0x29,0xca]);
+                            patch_forward8(code, positive_done)?;
+                            patch_forward8(code, nonnegative)?;
+                        }
+                        code.push(0x52); // publish RDX remainder
                         continue;
                     }
                 }

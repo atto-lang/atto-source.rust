@@ -132,3 +132,61 @@ fn division_order_and_fault_precedence() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn named_remainder_admission_and_host_reference() {
+    for bad in ["Integer.rem(1)", "Integer.mod(1,2,3)", "Integer.foo(1,2)",
+        "Integer.rem(1,)", "Integer.mod(1,2", "1 % 2", "rem(1,2)"] {
+        assert!(compile(&source(bad)).is_err(), "{bad}");
+    }
+    for name in ["rem", "mod"] {
+        assert_eq!(evaluate(&parse(&source(&format!("Integer.{name}(-9223372036854775808,-1)"))).unwrap()), Ok(0));
+        assert_eq!(evaluate(&parse(&source(&format!("Integer.{name}(1,0)"))).unwrap()), Err(Error::DivisionByZero));
+    }
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn named_remainder_native_differential() {
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-rem-mod-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let xs=[i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
+    let mut n=0;
+    let mut check=|expr: &str, expected: Result<i64,i32>| {
+        let s=source(expr);
+        let host=evaluate(&parse(&s).unwrap());
+        match expected {
+            Ok(v)=>assert_eq!(host,Ok(v),"{expr}"),
+            Err(70)=>assert_eq!(host,Err(Error::Overflow),"{expr}"),
+            Err(71)=>assert_eq!(host,Err(Error::DivisionByZero),"{expr}"),
+            Err(other)=>panic!("unexpected fixture code {other}"),
+        }
+        let path=dir.join(format!("guest-{n}"));
+        fs::write(&path,compile(&s).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        let out=Command::new(&path).output().unwrap();
+        match expected {
+            Ok(v)=>{assert_eq!(out.status.code(),Some(0),"{expr}");assert_eq!(out.stdout,v.to_le_bytes(),"{expr}");},
+            Err(code)=>{assert_eq!(out.status.code(),Some(code),"{expr}");assert!(out.stdout.is_empty(),"{expr}");}
+        }
+        n+=1;
+    };
+    for a in xs { for b in xs { for name in ["rem","mod"] {
+        let expected=if b==0 {Err(71)} else {
+            let (x,y)=(i128::from(a),i128::from(b));
+            Ok(i64::try_from(if name=="rem" {x%y} else {x.rem_euclid(y)}).unwrap())
+        };
+        check(&format!("Integer.{name}({a},{b})"),expected);
+    }}}
+    for (expr,expected) in [
+        ("Integer.rem(-7,3)",Ok(-1)),("Integer.mod(-7,-3)",Ok(2)),
+        ("Integer.mod(-1,-9223372036854775808)",Ok(i64::MAX)),
+        ("Integer.rem(-9223372036854775808,-1)",Ok(0)),
+        ("Integer.mod(Integer.rem(-7,3),3)*2",Ok(4)),
+        ("Integer.mod(9223372036854775807+1,0)",Err(70)),
+        ("Integer.rem(1/0,9223372036854775807+1)",Err(71)),
+        ("Integer.mod(1,0)+1",Err(71))
+    ] { check(expr,expected); }
+    assert_eq!(n,250);
+    fs::remove_dir_all(dir).unwrap();
+}

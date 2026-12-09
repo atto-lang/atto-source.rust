@@ -39,3 +39,9 @@ jobs:
           cat division-proof.out
           printf 'unsat\nunsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\nsat\n' > division-proof.expected
           diff -u division-proof.expected division-proof.out
+      - name: Verify abstract remainder and modulus model
+        run: |
+          z3 verification/remainder-modulus.smt2 > remainder-proof.out
+          cat remainder-proof.out
+          printf 'unsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\n' > remainder-proof.expected
+          diff -u remainder-proof.expected remainder-proof.out
