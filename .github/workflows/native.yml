@@ -137,3 +137,9 @@ jobs:
         run: |
           python3 verification/backend_adapters.py --self-test --cc "$(command -v gcc)"
           python3 verification/backend_adapters.py --self-test --cc "$(command -v clang)"
+      - name: Verify exact conditional corpus and coverage gate
+        run: |
+          python3 verification/corpus_gate.py
+          z3 verification/corpus-coverage.smt2 > corpus-coverage.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > corpus-coverage.expected
+          diff -u corpus-coverage.expected corpus-coverage.out

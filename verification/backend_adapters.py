@@ -8,6 +8,7 @@ import re
 import subprocess
 import tempfile
 from types import SimpleNamespace
+from corpus_gate import load, complete, MODES
 
 DRIVER = r'''#include <stdint.h>
 #include <inttypes.h>
@@ -115,15 +116,17 @@ def main():
     if a.self_test: self_test(cc); return
     if not (a.backend and a.compiler and a.corpus) or (a.backend=='forge' and not a.include): p.error('backend/compiler/corpus and Forge include required')
     compiler=str(Path(a.compiler).resolve(strict=True)); include=str(Path(a.include).resolve(strict=True)) if a.include else None
-    cases=json.loads(Path(a.corpus).read_bytes()); incomplete=False
-    print(json.dumps(dict(backend=a.backend,compiler_sha256=hashlib.sha256(Path(compiler).read_bytes()).hexdigest(),corpus_sha256=hashlib.sha256(Path(a.corpus).read_bytes()).hexdigest())))
+    raw,cases=load(a.corpus); records=[]
+    print(json.dumps(dict(backend=a.backend,compiler_sha256=hashlib.sha256(Path(compiler).read_bytes()).hexdigest(),corpus_sha256=hashlib.sha256(raw).hexdigest())))
     for case in cases:
-        for opt in ('-O0','-O2'):
+        for opt in MODES:
             actual=run_case(a.backend,compiler,cc,include,case['source'],opt)
-            status=classify(case['expected'],actual); incomplete |= status!='MATCH'
+            status=classify(case['expected'],actual); records.append((case['id'],opt,status))
             print(json.dumps(dict(id=case['id'],link_or_cxx_opt=opt,source_sha256=hashlib.sha256(case['source'].encode('ascii')).hexdigest(),status=status,observation=actual)))
     # No overall parity pass from incomplete or merely unqualified negative cases.
-    raise SystemExit(3 if incomplete else 0)
+    qualified=complete(records,cases)
+    print(json.dumps(dict(status="MATCH_ALL" if qualified else "INCOMPLETE", records=len(records))))
+    raise SystemExit(0 if qualified else 3)
 
 
 if __name__=='__main__': main()
