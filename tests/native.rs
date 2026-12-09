@@ -29,7 +29,6 @@ fn native_differential() {
     use std::fs;
     let dir = std::env::temp_dir().join(format!("atto-rust-native-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
-    let path = dir.join("guest");
     let values = [i64::MIN, -2, -1, 0, 1, 2, i64::MAX];
     let mut count = 0;
     for a in values {
@@ -37,6 +36,7 @@ fn native_differential() {
             for op in ["+", "-", "*"] {
                 let s = source(&format!("({a}) {op} ({b})"));
                 let expected = evaluate(&parse(&s).unwrap());
+                let path = dir.join(format!("guest-{count}"));
                 fs::write(&path, compile(&s).unwrap()).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
                 let output = Command::new(&path).output().unwrap();
@@ -50,7 +50,9 @@ fn native_differential() {
         }
     }
     for (expr, expected) in [("2 + 3 * 4", Some(14_i64)), ("(2 + 3) * 4", Some(20)), ("9223372036854775807 + 1 - 1", None)] {
+        let path = dir.join(format!("guest-{count}"));
         fs::write(&path, compile(&source(expr)).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         let result = Command::new(&path).output().unwrap();
         match expected { Some(n) => { assert!(result.status.success()); assert_eq!(result.stdout,n.to_le_bytes()); }, None => assert_eq!(result.status.code(),Some(70)) }
         count += 1;

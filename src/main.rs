@@ -6,7 +6,7 @@ use std::{fs, process::ExitCode};
 fn run() -> Result<(), String> {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
     if a.len() == 1 && a[0] == "--version" {
-        println!("attoc-rust {}", env!("CARGO_PKG_VERSION")); return Ok(());
+        println!("attoc-rust {} (NOT_CERTIFIED)", env!("CARGO_PKG_VERSION")); return Ok(());
     }
     if a.len() == 1 && a[0] == "--help" {
         println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT"); return Ok(());
@@ -41,6 +41,6 @@ fn write_new(_path: &Path, _bytes: &[u8]) -> Result<(), String> { Err("E_UNSUPPO
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
-        Err(e) => { eprintln!("{e}"); ExitCode::FAILURE }
+        Err(e) => { eprintln!("{e}"); ExitCode::from(2) }
     }
 }

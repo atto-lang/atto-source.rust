@@ -13,3 +13,6 @@ resolver = "2"
 
 [lints.rust]
 unsafe_code = "forbid"
+
+[profile.release]
+overflow-checks = true
