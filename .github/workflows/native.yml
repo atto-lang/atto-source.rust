@@ -106,3 +106,8 @@ jobs:
           z3 verification/cfg-dominance.smt2 > cfg-dominance.out
           printf 'unsat\nunsat\nunsat\nsat\nsat\n' > cfg-dominance.expected
           diff -u cfg-dominance.expected cfg-dominance.out
+      - name: Verify abstract selected branch outcome
+        run: |
+          z3 verification/branch-selection.smt2 > branch-selection.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > branch-selection.expected
+          diff -u branch-selection.expected branch-selection.out

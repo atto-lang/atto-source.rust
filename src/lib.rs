@@ -13,8 +13,11 @@ pub enum Expr {
     Name(String),
     Local(usize),
     Block(Vec<Expr>, Box<Expr>),
+    Select(Predicate, Box<Expr>, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
 }
+#[derive(Debug)]
+pub enum Predicate { Bool(bool), Equal(Box<Expr>,Box<Expr>) }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow, DivisionByZero, ConstOverflow, ConstDivisionByZero, UnknownName, DuplicateBinding }
 
@@ -54,6 +57,26 @@ impl<'a> Parser<'a> {
     }
     fn atom(&mut self, depth: usize) -> Result<Expr, Error> {
         if depth > MAX_DEPTH { return Err(Error::Limit); }
+        let head=if self.take(Token::Word("if")) {Some(false)}
+            else if self.take(Token::Word("ifnot")) || self.take(Token::Word("unless")) {Some(true)}
+            else {None};
+        if let Some(negated)=head {
+            let condition=if self.take(Token::Word("true")) {Predicate::Bool(true)}
+                else if self.take(Token::Word("false")) {Predicate::Bool(false)}
+                else {
+                    let a=self.expr(depth+1)?;
+                    self.require(Token::Word("eq"))?;
+                    let b=self.expr(depth+1)?;
+                    Predicate::Equal(Box::new(a),Box::new(b))
+                };
+            self.require(Token::Word("then"))?;
+            let yes=self.expr(depth+1)?;
+            self.require(Token::Word("else"))?;
+            let no=self.expr(depth+1)?;
+            self.require(Token::Word("fi"))?;
+            let (yes,no)=if negated {(no,yes)} else {(yes,no)};
+            return Ok(Expr::Select(condition,Box::new(yes),Box::new(no)));
+        }
         if self.take(Token::Punct(b'(')) {
             let e = self.expr(depth + 1)?;
             self.require(Token::Punct(b')'))?;
@@ -111,7 +134,7 @@ impl<'a> Parser<'a> {
 fn reserved(s: &str) -> bool {
     matches!(s, "pub" | "fnc" | "main" | "int" | "return" | "Integer" |
         "rem" | "mod" | "const" | "val" | "let" | "set" | "mut" | "true" | "false" |
-        "actor" | "class" | "struct" | "define" | "if" | "else" | "while" | "end")
+        "actor" | "class" | "struct" | "define" | "if" | "ifnot" | "unless" | "then" | "else" | "fi" | "eq" | "elif" | "while" | "end")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,7 +148,10 @@ enum HirKind {
     Constant { binding: usize, value: i64 },
     Runtime { binding: usize, slot: usize },
     Checked(Op, Box<HirExpr>, Box<HirExpr>),
+    Select(HirPredicate, Box<HirExpr>, Box<HirExpr>),
 }
+#[derive(Debug)]
+enum HirPredicate { Bool(bool), Equal(Box<HirExpr>,Box<HirExpr>) }
 #[derive(Debug)]
 struct ConstBinding { name: String, ty: ScalarType, value: BindingValue }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +172,16 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
             }
         }
         Expr::Local(_) | Expr::Block(_,_) => return Err(Error::Syntax),
+        Expr::Select(condition,yes,no)=>{
+            let condition=match condition {
+                Predicate::Bool(v)=>HirPredicate::Bool(*v),
+                Predicate::Equal(a,b)=>HirPredicate::Equal(
+                    Box::new(resolve(a,bindings,in_const)?),
+                    Box::new(resolve(b,bindings,in_const)?)),
+            };
+            HirKind::Select(condition,Box::new(resolve(yes,bindings,in_const)?),
+                Box::new(resolve(no,bindings,in_const)?))
+        }
         Expr::Binary(op,a,b) => {
             // The initial constexpr profile excludes named call syntax.
             if in_const && matches!(op,Op::Rem | Op::Mod) { return Err(Error::Unsupported); }
@@ -172,6 +208,14 @@ fn erase_hir(e:&HirExpr,bindings:&[ConstBinding])->Result<Expr,Error> {
             let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
             if b.ty!=e.ty || b.value!=BindingValue::Runtime(*slot) { return Err(Error::Syntax); }
             Expr::Local(*slot)
+        }
+        HirKind::Select(condition,yes,no)=>{
+            let condition=match condition {
+                HirPredicate::Bool(v)=>Predicate::Bool(*v),
+                HirPredicate::Equal(a,b)=>Predicate::Equal(
+                    Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
+            };
+            Expr::Select(condition,Box::new(erase_hir(yes,bindings)?),Box::new(erase_hir(no,bindings)?))
         }
         HirKind::Checked(op,a,b)=>Expr::Binary(*op,
             Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
@@ -244,6 +288,10 @@ fn evaluate_local(e:&Expr,locals:&[i64])->Result<i64,Error> {
         Expr::Name(_) => Err(Error::UnknownName),
         Expr::Local(slot)=>locals.get(*slot).copied().ok_or(Error::UnknownName),
         Expr::Block(_,_)=>Err(Error::Syntax),
+        Expr::Select(c,yes,no)=>{
+            let flag=match c {Predicate::Bool(v)=>*v,Predicate::Equal(a,b)=>evaluate_local(a,locals)?==evaluate_local(b,locals)?};
+            evaluate_local(if flag {yes} else {no},locals)
+        }
         Expr::Binary(op, a, b) => {
             let a = i128::from(evaluate_local(a,locals)?);
             let b = i128::from(evaluate_local(b,locals)?);
@@ -276,6 +324,7 @@ fn lower_local_ssa(e:&Expr,out:&mut Vec<Ssa>,locals:&[usize])->Result<usize,Erro
         Expr::Name(_) => return Err(Error::UnknownName),
         Expr::Local(slot)=>return locals.get(*slot).copied().ok_or(Error::UnknownName),
         Expr::Block(_,_)=>return Err(Error::Syntax),
+        Expr::Select(..)=>return Err(Error::Unsupported),
         Expr::Binary(op,a,b) => {
             let lhs = lower_local_ssa(a,out,locals)?;
             let rhs = lower_local_ssa(b,out,locals)?;
@@ -545,11 +594,59 @@ fn fold_if_agreed(original: Result<i64, Error>, candidate: Result<i64, Error>, b
     }
 }
 
+// Emit structured selections only as whole result/arm expressions; the
+// straight-line verifier continues to reject selections inside arithmetic or
+// runtime initializer blocks until general CFG lowering is available.
+fn emit_selection(e:&Expr,code:&mut Vec<u8>,branches:&mut Vec<usize>,zero:&mut Vec<usize>,budget:&mut usize)->Result<(),Error> {
+    *budget=budget.checked_add(1).ok_or(Error::Limit)?;
+    if *budget>MAX_TOKENS {return Err(Error::Limit);}
+    if let Expr::Select(condition,yes,no)=e {
+        match condition {
+            Predicate::Bool(v)=>{
+                code.extend([0xb8, u8::from(*v),0,0,0,0x48,0x85,0xc0]);
+            }
+            Predicate::Equal(a,b)=>{
+                // The left value is saved while the right is evaluated.
+                emit_selection(a,code,branches,zero,budget)?;
+                code.push(0x50);
+                emit_selection(b,code,branches,zero,budget)?;
+                code.extend([0x59,0x48,0x39,0xc1]); // compare left and right
+            }
+        }
+        // False when literal is zero or equality comparison is unequal.
+        let opcode=match condition {Predicate::Bool(_)=>0x84,Predicate::Equal(..)=>0x85};
+        code.extend([0x0f,opcode]);
+        let false_off=code.len();code.extend([0;4]);
+        emit_selection(yes,code,branches,zero,budget)?;
+        code.push(0xe9);
+        let join_off=code.len();code.extend([0;4]);
+        let false_target=code.len();
+        emit_selection(no,code,branches,zero,budget)?;
+        let join_target=code.len();
+        // Materialize a real in-buffer join instruction before patching.
+        code.push(0x90);
+        patch_forward32(code,false_off,false_target)?;
+        patch_forward32(code,join_off,join_target)?;
+        return Ok(());
+    }
+    let mut ssa=Vec::new();
+    let result=lower_ssa(e,&mut ssa)?;
+    cfg::validate_scalar(&ssa,result)?;
+    *budget=budget.checked_add(ssa.len()).ok_or(Error::Limit)?;
+    if *budget>MAX_TOKENS {return Err(Error::Limit);}
+    let mir=ssa_to_stack(&ssa,result)?;
+    emit(&mir,code,branches,zero)
+}
+
 fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
     let mut zero_branches = Vec::new();
+    if matches!(&e,Expr::Select(..)) {
+        let mut budget=0;
+        emit_selection(&e,&mut code,&mut branches,&mut zero_branches,&mut budget)?;
+    } else {
     let mut ssa = Vec::new();
     let result = lower_ssa(&e, &mut ssa)?;
     cfg::validate_scalar(&ssa,result)?;
@@ -560,6 +657,7 @@ fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
         fold_if_agreed(evaluate(&e), checked_ssa_value(&ssa,result), mir)?
     } else { mir };
     emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
+    }
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
         0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);

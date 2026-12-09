@@ -373,3 +373,57 @@ fn runtime_val_native_cases() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn value_if_admission() {
+    for (expr,expected) in [
+        ("if true then 42 else 1/0 fi",Ok(42)),
+        ("if false then 1/0 else 42 fi",Ok(42)),
+        ("if 6*7 eq 42 then 42 else 1/0 fi",Ok(42)),
+        ("unless false then 42 else 1/0 fi",Ok(42)),
+        ("ifnot true then 1/0 else 42 fi",Ok(42)),
+        ("if 1/0 eq 0 then 42 else 0 fi",Err(Error::DivisionByZero)),
+        ("if true then 9223372036854775807+1 else 42 fi",Err(Error::Overflow)),
+        ("if true then if false then 1/0 else 42 fi else 1/0 fi",Ok(42)),
+    ] {
+        let s=source(expr);
+        assert_eq!(evaluate(&parse(&s).unwrap()),expected,"{expr}");
+        assert_eq!(compile(&s).unwrap(),atto_rust::compile_optimized(&s).unwrap());
+    }
+    for expr in ["if 1 then 42 else 0 fi","if true then 42 fi",
+        "if true then 42 else false fi","if true then 42 else unknown fi",
+        "if true then return 42 else 0 fi"] {
+        assert!(compile(&source(expr)).is_err(),"{expr}");
+    }
+    let s="pub fnc main(): int { const int v = if true then 42 else 1/0 fi; return v; }";
+    assert_eq!(evaluate(&parse(s).unwrap()),Ok(42));
+    assert!(compile(s).is_ok());
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn value_if_native_selected_arm() {
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-if-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (i,(expr,status,value)) in [
+        ("if true then 42 else 1/0 fi",0,42_i64),
+        ("if false then 1/0 else 42 fi",0,42),
+        ("if 6*7 eq 42 then 42 else 1/0 fi",0,42),
+        ("if 1 eq 2 then 1/0 else 42 fi",0,42),
+        ("ifnot true then 1/0 else 42 fi",0,42),
+        ("unless false then 42 else 1/0 fi",0,42),
+        ("if 1/0 eq 0 then 42 else 0 fi",71,0),
+        ("if true then 9223372036854775807+1 else 42 fi",70,0),
+        ("if false then 42 else 1/0 fi",71,0),
+        ("if true then if false then 1/0 else 42 fi else 1/0 fi",0,42),
+    ].into_iter().enumerate() {
+        let path=dir.join(format!("guest-{i}"));
+        fs::write(&path,compile(&source(expr)).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        let out=Command::new(&path).output().unwrap();
+        assert_eq!(out.status.code(),Some(status),"{expr}");
+        if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}
+        else {assert!(out.stdout.is_empty());}
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
