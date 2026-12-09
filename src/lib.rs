@@ -350,3 +350,29 @@ mod native_layout_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod admission_budget_tests {
+    use super::*;
+    #[test]
+    fn bounded_source_and_nesting() {
+        let wrap = |e: &str| format!("pub fnc main(): int {{ return {e}; }}");
+        assert_eq!(compile(&" ".repeat(MAX_SOURCE+1)), Err(Error::Limit));
+        let nested = format!("{}1{}", "(".repeat(MAX_DEPTH+1), ")".repeat(MAX_DEPTH+1));
+        assert_eq!(compile(&wrap(&nested)), Err(Error::Limit));
+        let long = vec!["1"; MAX_TOKENS].join("+");
+        assert_eq!(compile(&wrap(&long)), Err(Error::Limit));
+        assert_eq!(compile(&wrap("170141183460469231731687303715884105728")), Err(Error::LiteralRange));
+        assert_eq!(compile(&wrap("１")), Err(Error::Unsupported));
+    }
+    #[test]
+    fn short_forward_branch_bounds() {
+        let mut valid = vec![0; 128];
+        assert_eq!(patch_forward8(&mut valid, 0), Ok(()));
+        assert_eq!(valid[0], 127);
+        let mut invalid = vec![0; 129];
+        assert_eq!(patch_forward8(&mut invalid, 0), Err(Error::Limit));
+        assert_eq!(invalid[0], 0);
+        assert_eq!(patch_forward8(&mut invalid, usize::MAX), Err(Error::Limit));
+    }
+}
