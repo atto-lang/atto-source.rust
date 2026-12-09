@@ -320,6 +320,46 @@ fn put64(b: &mut [u8], off: usize, n: u64) { b[off..off+8].copy_from_slice(&n.to
 /// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
 /// exit 70 on checked arithmetic overflow; 71 on zero divisor; 74 on unsuccessful write.
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
+    compile_with_folding(source, false)
+}
+
+/// Opt-in closed scalar folding; errors retain the exact baseline lowering.
+pub fn compile_optimized(source: &str) -> Result<Vec<u8>, Error> {
+    compile_with_folding(source, true)
+}
+
+fn checked_ssa_value(ssa: &[Ssa], result: usize) -> Result<i64, Error> {
+    use arithmetic_reference::{checked, Fault, Operation};
+    let mut values: Vec<i64> = Vec::new();
+    for inst in ssa {
+        let value = match *inst {
+            Ssa::Const(n) => n,
+            Ssa::Binary {op,lhs,rhs} => {
+                let op = match op {
+                    Op::Add=>Operation::Add, Op::Sub=>Operation::Sub,
+                    Op::Mul=>Operation::Mul, Op::Div=>Operation::Div,
+                    Op::Rem=>Operation::Rem, Op::Mod=>Operation::Mod,
+                };
+                checked(op,*values.get(lhs).ok_or(Error::Syntax)?,
+                    *values.get(rhs).ok_or(Error::Syntax)?).map_err(|fault| match fault {
+                        Fault::Overflow=>Error::Overflow,
+                        Fault::DivisionByZero=>Error::DivisionByZero,
+                    })?
+            }
+        };
+        values.push(value);
+    }
+    values.get(result).copied().ok_or(Error::Syntax)
+}
+
+fn fold_if_agreed(original: Result<i64, Error>, candidate: Result<i64, Error>, baseline: VerifiedMir) -> Result<VerifiedMir, Error> {
+    match (original,candidate) {
+        (Ok(a),Ok(b)) if a==b => verify(vec![Inst::Const(a)]),
+        _ => Ok(baseline),
+    }
+}
+
+fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
@@ -327,6 +367,9 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let mut ssa = Vec::new();
     let result = lower_ssa(&e, &mut ssa)?;
     let mir = ssa_to_stack(&ssa, result)?;
+    let mir = if folding {
+        fold_if_agreed(evaluate(&e), checked_ssa_value(&ssa,result), mir)?
+    } else { mir };
     emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
@@ -559,5 +602,19 @@ mod ir_differential {
             Ssa::Binary{op:Op::Div,lhs:0,rhs:1},
             Ssa::Binary{op:Op::Add,lhs:2,rhs:3}];
         assert_eq!(eval_ssa(&invalid,3),Err(Error::Syntax));
+    }
+}
+
+#[cfg(test)]
+mod folding_policy_tests {
+    use super::*;
+    fn baseline() -> VerifiedMir { verify(vec![Inst::Const(2),Inst::Const(3),Inst::Checked(Op::Add)]).unwrap() }
+    #[test]
+    fn independent_agreement_required() {
+        assert_eq!(fold_if_agreed(Ok(5),Ok(5),baseline()).unwrap().0.len(),1);
+        for (a,b) in [(Ok(5),Ok(6)),(Err(Error::Overflow),Ok(0)),
+            (Ok(5),Err(Error::Overflow)),(Err(Error::DivisionByZero),Err(Error::DivisionByZero))] {
+            assert_eq!(fold_if_agreed(a,b,baseline()).unwrap().0.len(),3);
+        }
     }
 }

@@ -86,3 +86,8 @@ jobs:
           cat fault-order.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fault-order.expected
           diff -u fault-order.expected fault-order.out
+      - name: Verify abstract folding admission
+        run: |
+          z3 verification/fold-policy.smt2 > fold-policy.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fold-policy.expected
+          diff -u fold-policy.expected fold-policy.out

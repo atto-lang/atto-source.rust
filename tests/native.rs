@@ -244,3 +244,52 @@ fn nested_checked_arithmetic_against_independent_oracle() {
     fs::remove_dir_all(dir).unwrap();
     println!("executed nested independent oracle guests: {count}");
 }
+
+#[test]
+fn optimized_admission_and_fault_fallback() {
+    use atto_rust::compile_optimized;
+    for expr in ["9223372036854775807+1","1/0","-9223372036854775808/-1",
+        "0*(1/0)","(1/0)+(9223372036854775807+1)","(9223372036854775807+1)+(1/0)"] {
+        let s=source(expr);
+        assert_eq!(compile_optimized(&s).unwrap(),compile(&s).unwrap(),"{expr}");
+    }
+    for s in ["actor A {}", "pub fnc main(): int { return 1 % 2; }","pub fnc main(): int { return 9223372036854775808; }"] {
+        assert_eq!(compile_optimized(s),compile(s));
+    }
+    assert!(compile_optimized(&source("2+3*4")).unwrap().len() < compile(&source("2+3*4")).unwrap().len());
+}
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn optimized_and_baseline_native_equivalence() {
+    use atto_rust::compile_optimized;
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-opt-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let xs=[i64::MIN,-1,0,1,i64::MAX];
+    let mut count=0;
+    for a in xs { for b in xs { for op in ["+","-","*","/","rem","mod"] {
+        let expr=if op=="rem"||op=="mod" {format!("Integer.{op}({a},{b})")} else {format!("({a}) {op} ({b})")};
+        let s=source(&expr);
+        let before=compile(&s).unwrap();
+        let after=compile_optimized(&s).unwrap();
+        let expected=evaluate(&parse(&s).unwrap());
+        if expected.is_err() { assert_eq!(before,after,"{s}"); }
+        else { assert!(after.len()<before.len(),"{s}"); }
+        assert_eq!(after,compile_optimized(&s).unwrap());
+        for (label,bytes) in [("base",before),("opt",after)] {
+            let path=dir.join(format!("{label}-{count}"));
+            fs::write(&path,bytes).unwrap();
+            fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+            let out=Command::new(&path).output().unwrap();
+            match &expected {
+                Ok(n)=>{assert_eq!(out.status.code(),Some(0),"{s}");assert_eq!(out.stdout,n.to_le_bytes(),"{s}");}
+                Err(Error::Overflow)=>{assert_eq!(out.status.code(),Some(70),"{s}");assert!(out.stdout.is_empty());}
+                Err(Error::DivisionByZero)=>{assert_eq!(out.status.code(),Some(71),"{s}");assert!(out.stdout.is_empty());}
+                Err(e)=>panic!("unexpected error {e:?}"),
+            }
+        }
+        count+=1;
+    }}}
+    assert_eq!(count,150);
+    fs::remove_dir_all(dir).unwrap();
+}
