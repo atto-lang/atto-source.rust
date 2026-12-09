@@ -9,10 +9,11 @@ pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
 #[derive(Debug)]
 pub enum Expr {
     Int(i64),
+    Name(String),
     Binary(Op, Box<Expr>, Box<Expr>),
 }
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow, DivisionByZero }
+pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow, DivisionByZero, ConstOverflow, ConstDivisionByZero, UnknownName, DuplicateBinding }
 
 #[derive(Debug, PartialEq)]
 enum Token<'a> { Word(&'a str), Num(&'a str), Punct(u8) }
@@ -33,7 +34,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             i += 1;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*/.,".contains(&b[i]) {
+        } else if b"():{};+-*/.,=".contains(&b[i]) {
             out.push(Token::Punct(b[i])); i += 1;
         } else { return Err(Error::Unsupported); }
         if out.len() > MAX_TOKENS { return Err(Error::Limit); }
@@ -75,6 +76,11 @@ impl<'a> Parser<'a> {
                 self.at += 1;
                 Ok(Expr::Int(i64::try_from(signed).map_err(|_| Error::LiteralRange)?))
             }
+            Some(Token::Word(s)) if !negative && !reserved(s) => {
+                let name = (*s).to_owned();
+                self.at += 1;
+                Ok(Expr::Name(name))
+            }
             _ => Err(Error::Syntax),
         }
     }
@@ -99,22 +105,106 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 }
-pub fn parse(source: &str) -> Result<Expr, Error> {
-    let mut p = Parser { tokens: lex(source)?, at: 0 };
-    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return","Integer","rem","mod"].contains(w))) {
-        return Err(Error::Unsupported);
+fn reserved(s: &str) -> bool {
+    matches!(s, "pub" | "fnc" | "main" | "int" | "return" | "Integer" |
+        "rem" | "mod" | "const" | "val" | "let" | "set" | "mut" | "true" | "false" |
+        "actor" | "class" | "struct" | "define" | "if" | "else" | "while" | "end")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarType { I64 }
+
+#[derive(Debug)]
+struct HirExpr { ty: ScalarType, kind: HirKind }
+#[derive(Debug)]
+enum HirKind {
+    Literal(i64),
+    Constant { binding: usize, value: i64 },
+    Checked(Op, Box<HirExpr>, Box<HirExpr>),
+}
+#[derive(Debug)]
+struct ConstBinding { name: String, ty: ScalarType, value: i64 }
+struct HirProgram { bindings: Vec<ConstBinding>, result: HirExpr }
+
+fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExpr, Error> {
+    let kind = match e {
+        Expr::Int(n) => HirKind::Literal(*n),
+        Expr::Name(name) => {
+            let (binding,b) = bindings.iter().enumerate().find(|(_,b)| b.name == *name)
+                .ok_or(Error::UnknownName)?;
+            if b.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+            HirKind::Constant { binding, value:b.value }
+        }
+        Expr::Binary(op,a,b) => {
+            // The initial constexpr profile excludes named call syntax.
+            if in_const && matches!(op,Op::Rem | Op::Mod) { return Err(Error::Unsupported); }
+            let a=resolve(a,bindings,in_const)?;
+            let b=resolve(b,bindings,in_const)?;
+            if a.ty != ScalarType::I64 || b.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+            HirKind::Checked(*op,Box::new(a),Box::new(b))
+        }
+    };
+    Ok(HirExpr {ty:ScalarType::I64,kind})
+}
+
+// Erase typed constants only after validating their lexical binding identity.
+fn erase_hir(e:&HirExpr,bindings:&[ConstBinding])->Result<Expr,Error> {
+    if e.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+    Ok(match &e.kind {
+        HirKind::Literal(n)=>Expr::Int(*n),
+        HirKind::Constant{binding,value}=>{
+            let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
+            if b.ty!=e.ty || b.value!=*value { return Err(Error::Syntax); }
+            Expr::Int(*value)
+        }
+        HirKind::Checked(op,a,b)=>Expr::Binary(*op,
+            Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
+    })
+}
+
+fn parse_hir(source:&str)->Result<HirProgram,Error> {
+    let mut p=Parser {tokens:lex(source)?,at:0};
+    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{')] { p.require(t)?; }
+    let mut bindings: Vec<ConstBinding>=Vec::new();
+    loop {
+        if p.take(Token::Word("const")) { p.require(Token::Word("int"))?; }
+        else if !p.take(Token::Word("int")) { break; }
+        let name=match p.tokens.get(p.at) {
+            Some(Token::Word(s)) if !reserved(s)=>(*s).to_owned(),
+            _=>return Err(Error::Syntax),
+        };
+        p.at+=1;
+        if bindings.iter().any(|b|b.name==name) { return Err(Error::DuplicateBinding); }
+        p.require(Token::Punct(b'='))?;
+        let init=p.expr(0)?;
+        p.require(Token::Punct(b';'))?;
+        let typed=resolve(&init,&bindings,true)?;
+        let resolved=erase_hir(&typed,&bindings)?;
+        let value=evaluate(&resolved).map_err(|e|match e {
+            Error::Overflow=>Error::ConstOverflow,
+            Error::DivisionByZero=>Error::ConstDivisionByZero,
+            other=>other,
+        })?;
+        bindings.push(ConstBinding{name,ty:ScalarType::I64,value});
     }
-    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{'),Token::Word("return")] { p.require(t)?; }
-    let e = p.expr(0)?;
+    p.require(Token::Word("return"))?;
+    let result=p.expr(0)?;
     p.require(Token::Punct(b';'))?;
     p.require(Token::Punct(b'}'))?;
-    if p.at != p.tokens.len() { return Err(Error::Unsupported); }
-    Ok(e)
+    if p.at!=p.tokens.len() { return Err(Error::Unsupported); }
+    let result=resolve(&result,&bindings,false)?;
+    Ok(HirProgram{bindings,result})
+}
+
+pub fn parse(source:&str)->Result<Expr,Error> {
+    let program=parse_hir(source)?;
+    erase_hir(&program.result,&program.bindings)
 }
 // Independent wide-integer evaluator: not a native execution substitute.
 pub fn evaluate(e: &Expr) -> Result<i64, Error> {
     match e {
         Expr::Int(n) => Ok(*n),
+        Expr::Name(_) => Err(Error::UnknownName),
         Expr::Binary(op, a, b) => {
             let a = i128::from(evaluate(a)?);
             let b = i128::from(evaluate(b)?);
@@ -136,6 +226,7 @@ enum Ssa { Const(i64), Binary { op: Op, lhs: usize, rhs: usize } }
 fn lower_ssa(e: &Expr, out: &mut Vec<Ssa>) -> Result<usize, Error> {
     let inst = match e {
         Expr::Int(n) => Ssa::Const(*n),
+        Expr::Name(_) => return Err(Error::UnknownName),
         Expr::Binary(op,a,b) => {
             let lhs = lower_ssa(a,out)?;
             let rhs = lower_ssa(b,out)?;

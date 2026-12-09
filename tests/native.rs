@@ -293,3 +293,34 @@ fn optimized_and_baseline_native_equivalence() {
     assert_eq!(count,150);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn typed_const_admission_and_values() {
+    for (body,value) in [
+        ("const int a = 40; int b = 2; return a+b;",42),
+        ("int a = 7; const int b = a*a; return b+a;",56),
+        ("const int a = -9223372036854775808; return Integer.mod(a,-1);",0),
+        ("const int a = 1+2*3; return a+a;",14),
+    ] {
+        let s=format!("pub fnc main(): int {{ {body} }}");
+        assert_eq!(evaluate(&parse(&s).unwrap()),Ok(value));
+        assert!(compile(&s).is_ok());
+        assert!(atto_rust::compile_optimized(&s).is_ok());
+    }
+    for (body,error) in [
+        ("const int a = 9223372036854775807+1; return 0;",Error::ConstOverflow),
+        ("int a = 1/0; return 0;",Error::ConstDivisionByZero),
+        ("int a = a; return a;",Error::UnknownName),
+        ("int a = b; int b = 1; return a;",Error::UnknownName),
+        ("int a = 1; const int a = 2; return a;",Error::DuplicateBinding),
+        ("const int a = Integer.mod(1,2); return a;",Error::Unsupported),
+    ] {
+        let s=format!("pub fnc main(): int {{ {body} }}");
+        assert_eq!(compile(&s),Err(error));
+    }
+    for body in ["val int a = 1; return a;","int a = 1; a = 2; return a;",
+        "const mut int a = 1; return a;","const int a = foo(1); return a;"] {
+        let s=format!("pub fnc main(): int {{ {body} }}");
+        assert!(compile(&s).is_err());
+    }
+}

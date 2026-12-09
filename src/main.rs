@@ -22,7 +22,13 @@ fn run() -> Result<(), String> {
     fs::File::open(input).map_err(|e| e.to_string())?
         .take((atto_rust::MAX_SOURCE + 1) as u64).read_to_string(&mut source)
         .map_err(|e| e.to_string())?;
-    let artifact = (if folding { atto_rust::compile_optimized(&source) } else { atto_rust::compile(&source) }).map_err(|e| format!("E_{e:?}").to_uppercase())?;
+    let artifact = (if folding { atto_rust::compile_optimized(&source) } else { atto_rust::compile(&source) }).map_err(|e| match e {
+        atto_rust::Error::ConstOverflow => "E_CONST_OVERFLOW".into(),
+        atto_rust::Error::ConstDivisionByZero => "E_CONST_DIVISION_BY_ZERO".into(),
+        atto_rust::Error::UnknownName => "E_UNKNOWN_NAME".into(),
+        atto_rust::Error::DuplicateBinding => "E_DUPLICATE_BINDING".into(),
+        other => format!("E_{other:?}").to_uppercase(),
+    })?;
     if let Some(output) = output {
         write_new(Path::new(output), &artifact)?;
     }
