@@ -5,14 +5,14 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add, Sub, Mul }
+pub enum Op { Add, Sub, Mul, Div }
 #[derive(Debug)]
 pub enum Expr {
     Int(i64),
     Binary(Op, Box<Expr>, Box<Expr>),
 }
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow }
+pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow, DivisionByZero }
 
 #[derive(Debug, PartialEq)]
 enum Token<'a> { Word(&'a str), Num(&'a str), Punct(u8) }
@@ -33,7 +33,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             i += 1;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*".contains(&b[i]) {
+        } else if b"():{};+-*/".contains(&b[i]) {
             out.push(Token::Punct(b[i])); i += 1;
         } else { return Err(Error::Unsupported); }
         if out.len() > MAX_TOKENS { return Err(Error::Limit); }
@@ -68,8 +68,11 @@ impl<'a> Parser<'a> {
     }
     fn product(&mut self, depth: usize) -> Result<Expr, Error> {
         let mut e = self.atom(depth)?;
-        while self.take(Token::Punct(b'*')) {
-            e = Expr::Binary(Op::Mul, Box::new(e), Box::new(self.atom(depth)?));
+        loop {
+            let op = if self.take(Token::Punct(b'*')) { Op::Mul }
+                else if self.take(Token::Punct(b'/')) { Op::Div }
+                else { break };
+            e = Expr::Binary(op, Box::new(e), Box::new(self.atom(depth)?));
         }
         Ok(e)
     }
@@ -103,7 +106,7 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
         Expr::Binary(op, a, b) => {
             let a = i128::from(evaluate(a)?);
             let b = i128::from(evaluate(b)?);
-            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b };
+            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b, Op::Div => { if b == 0 { return Err(Error::DivisionByZero); } a / b } };
             i64::try_from(n).map_err(|_| Error::Overflow)
         }
     }
@@ -131,7 +134,7 @@ fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
     if depth != 1 { return Err(Error::Syntax); }
     Ok(VerifiedMir(code))
 }
-fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) {
     for inst in &mir.0 {
         match inst {
             Inst::Const(n) => {
@@ -144,6 +147,19 @@ fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
                     Op::Add => code.extend([0x48,0x01,0xc8]),
                     Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
                     Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+                    Op::Div => {
+                        // RAX = right, RCX = left. Swap for signed division.
+                        code.extend([0x48,0x91,0x48,0x85,0xc9,0x0f,0x84]);
+                        zero_branches.push(code.len()); code.extend([0;4]);
+                        // Unless divisor is -1, signed quotient cannot overflow.
+                        code.extend([0x48,0x83,0xf9,0xff,0x75,19]);
+                        code.extend([0x48,0xba]); code.extend(i64::MIN.to_le_bytes());
+                        code.extend([0x48,0x39,0xd0,0x0f,0x84]);
+                        branches.push(code.len()); code.extend([0;4]);
+                        // Sign-extend RAX into RDX:RAX; quotient in RAX.
+                        code.extend([0x48,0x99,0x48,0xf7,0xf9,0x50]);
+                        continue;
+                    }
                 }
                 code.extend([0x0f,0x80]); // jo rel32, before publishing result
                 branches.push(code.len()); code.extend([0;4]);
@@ -182,20 +198,27 @@ fn put16(b: &mut [u8], off: usize, n: u16) { b[off..off+2].copy_from_slice(&n.to
 fn put32(b: &mut [u8], off: usize, n: u32) { b[off..off+4].copy_from_slice(&n.to_le_bytes()); }
 fn put64(b: &mut [u8], off: usize, n: u64) { b[off..off+8].copy_from_slice(&n.to_le_bytes()); }
 /// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
-/// exit 70 on checked arithmetic overflow; 74 on unsuccessful write.
+/// exit 70 on checked arithmetic overflow; 71 on zero divisor; 74 on unsuccessful write.
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
+    let mut zero_branches = Vec::new();
     let mut instructions = Vec::new();
     lower(&e, &mut instructions);
     let mir = verify(instructions)?;
-    emit(&mir, &mut code, &mut branches);
+    emit(&mir, &mut code, &mut branches, &mut zero_branches);
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
         0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
     let overflow = code.len();
     code.extend([0xbf,70,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    let zero = code.len();
+    code.extend([0xbf,71,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    for off in zero_branches {
+        let rel = i32::try_from(zero - (off + 4)).map_err(|_| Error::Limit)?;
+        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
+    }
     for off in branches {
         let rel = i32::try_from(overflow - (off + 4)).map_err(|_| Error::Limit)?;
         code[off..off+4].copy_from_slice(&rel.to_le_bytes());
@@ -218,7 +241,7 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// Independent host arithmetic oracle, including division fault distinction.
-/// This API does not admit division in the source compiler.
+/// Independent of the source compiler's lowering.
 pub mod arithmetic_reference {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Operation { Add, Sub, Mul, Div }

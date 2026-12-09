@@ -19,6 +19,6 @@ target/release/attoc-rust compile tests/fixtures/scalar.atto -o guest
 ./guest | od -An -td8
 ```
 
-The guest writes one little-endian signed-i64 value to stdout; overflow exits with provisional status 70. Unsupported constructs fail before artifact emission. This is a trusted fixture ABI, not a canonical runtime or sandbox.
+The guest writes one little-endian signed-i64 value to stdout; overflow exits with provisional status 70 and division by zero with provisional status 71. Unsupported constructs fail before artifact emission. This is a trusted fixture ABI, not a canonical runtime or sandbox.
 
 See [roadmap](docs/roadmap.md) and [evidence ledger](docs/EVIDENCE.md). The compiler-native indexing protocol is [atto-index-facts-v1](https://github.com/atto-lang/atto-index.rs/blob/main/docs/FACTS_V1.md); producer integration is planned, not implemented.

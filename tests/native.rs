@@ -4,7 +4,7 @@ fn source(e: &str) -> String { format!("pub fnc main(): int {{ return {e}; }}") 
 
 #[test]
 fn rejected_before_artifact() {
-    for s in ["actor A {}", "pub fnc main(): int { return 1 / 2; }",
+    for s in ["actor A {}", "pub fnc main(): int { return 1 % 2; }",
         "pub fnc main(): int { return 9223372036854775808; }",
         "pub fnc main(): int { return 1; } extra",
         "pub fnc main(): int { return 1; } pub fnc main(): int { return 2; }"] {
@@ -33,7 +33,7 @@ fn native_differential() {
     let mut count = 0;
     for a in values {
         for b in values {
-            for op in ["+", "-", "*"] {
+            for op in ["+", "-", "*", "/"] {
                 let s = source(&format!("({a}) {op} ({b})"));
                 let expected = evaluate(&parse(&s).unwrap());
                 let path = dir.join(format!("guest-{count}"));
@@ -43,6 +43,7 @@ fn native_differential() {
                 match expected {
                     Ok(n) => { assert!(output.status.success(), "{s}"); assert_eq!(output.stdout, n.to_le_bytes(), "{s}"); }
                     Err(Error::Overflow) => { assert_eq!(output.status.code(), Some(70), "{s}"); assert!(output.stdout.is_empty()); }
+                    Err(Error::DivisionByZero) => { assert_eq!(output.status.code(), Some(71), "{s}"); assert!(output.stdout.is_empty()); }
                     Err(e) => panic!("unexpected reference error {e:?}"),
                 }
                 count += 1;
@@ -59,12 +60,12 @@ fn native_differential() {
     }
     fs::remove_dir_all(dir).unwrap();
     println!("executed native guest cases: {count}");
-    assert_eq!(count,150);
+    assert_eq!(count,199);
 }
 
 #[test]
 fn independent_checked_host_reference() {
-    // Consolidated boundary corpus from PRs #3 and #4. Division remains host-only.
+    // Consolidated boundary corpus from PRs #3 and #4.
     let values=[i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
     let mut cases=0;
     for a in values { for b in values { for op in ["+","-","*","/"] {
@@ -73,7 +74,7 @@ fn independent_checked_host_reference() {
         let oracle=wide.and_then(|n|i64::try_from(n).ok());
         let checked=match op { "+"=>a.checked_add(b),"-"=>a.checked_sub(b),"*"=>a.checked_mul(b),_=>a.checked_div(b) };
         assert_eq!(checked,oracle);
-        if op!="/" {
+        {
             let s=source(&format!("({a}) {op} ({b})"));
             assert_eq!(evaluate(&parse(&s).unwrap()).ok(),oracle);
         }
@@ -104,6 +105,30 @@ fn cli_constant_and_negative_admission() {
         fs::write(&input,invalid).unwrap();
         assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
         assert!(!output.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn division_order_and_fault_precedence() {
+    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    let dir=std::env::temp_dir().join(format!("atto-rust-division-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    for (i,(expr,code,value)) in [
+        ("-7 / 3",0,Some(-2_i64)), ("7 / -3",0,Some(-2)),
+        ("-7 / -3",0,Some(2)), ("20 / 3 * 2",0,Some(12)),
+        ("20 / (3 * 2)",0,Some(3)), ("-9223372036854775808 / -1",70,None),
+        ("0 / 0",71,None), ("(1 / 0) + (9223372036854775807 + 1)",71,None),
+        ("(9223372036854775807 + 1) + (1 / 0)",70,None),
+        ("-9223372036854775808 / 1",0,Some(i64::MIN))
+    ].into_iter().enumerate() {
+        let path=dir.join(format!("guest-{i}"));
+        fs::write(&path,compile(&source(expr)).unwrap()).unwrap();
+        fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+        let result=Command::new(&path).output().unwrap();
+        assert_eq!(result.status.code(),Some(code),"{expr}");
+        match value { Some(n)=>assert_eq!(result.stdout,n.to_le_bytes(),"{expr}"), None=>assert!(result.stdout.is_empty(),"{expr}") }
     }
     fs::remove_dir_all(dir).unwrap();
 }
