@@ -1,0 +1,40 @@
+; Signed machine-word correction, under abstract truncating remainder bounds.
+; Not an instruction decoder or end-to-end compiler proof.
+(set-logic QF_BV)
+(declare-const d (_ BitVec 64))
+(declare-const r (_ BitVec 64))
+(define-fun z () (_ BitVec 64) (_ bv0 64))
+(define-fun D () (_ BitVec 65) ((_ sign_extend 1) d))
+(define-fun R () (_ BitVec 65) ((_ sign_extend 1) r))
+(define-fun mag () (_ BitVec 65) (ite (bvslt d z) (bvneg D) D))
+(define-fun ideal () (_ BitVec 65) (ite (bvslt r z) (bvadd R mag) R))
+(define-fun word () (_ BitVec 64) (ite (bvslt r z) (ite (bvslt d z) (bvsub r d) (bvadd r d)) r))
+(assert (not (= d z)))
+(assert (and (bvslt (bvneg mag) R) (bvslt R mag)))
+; The 64-bit correction agrees with the widened operation, without wrap.
+(push)
+(assert (not (= ((_ sign_extend 1) word) ideal)))
+(check-sat)
+(pop)
+; Corrected word is nonnegative and below the divisor magnitude.
+(push)
+(assert (or (bvslt word z) (bvsge ((_ sign_extend 1) word) mag)))
+(check-sat)
+(pop)
+; A minimum signed divisor is supported without computing signed abs(d).
+(push)
+(assert (= d #x8000000000000000))
+(assert (not (= ((_ sign_extend 1) word) ideal)))
+(check-sat)
+(pop)
+; Mutation: skipping correction can produce negative results.
+(push)
+(assert (bvslt r z))
+(check-sat)
+(pop)
+; Mutation: always adding the signed divisor is wrong for negative d.
+(push)
+(assert (and (bvslt d z) (bvslt r z)))
+(assert (not (= ((_ sign_extend 1) (bvadd r d)) ideal)))
+(check-sat)
+(pop)

@@ -45,3 +45,9 @@ jobs:
           cat remainder-proof.out
           printf 'unsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\n' > remainder-proof.expected
           diff -u remainder-proof.expected remainder-proof.out
+      - name: Verify machine-word modulus correction
+        run: |
+          z3 verification/mod-word.smt2 > mod-word.out
+          cat mod-word.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > mod-word.expected
+          diff -u mod-word.expected mod-word.out

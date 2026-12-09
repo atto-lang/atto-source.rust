@@ -21,3 +21,9 @@ Local Z3 4.13.3.0 executed verification/division-guards.smt2: six UNSAT safety c
 The same draft adds exact named Integer.rem and Integer.mod in bounded scalar expressions. Zero divisor remains exit 71; MIN/-1 returns zero for remainder/modulus but division remains overflow. No raw percent operator is admitted. Added 242 boundary-pair guests and eight targeted guests (250 total additional planned cases), plus malformed-admission controls. No new native guest results claimed.
 
 Locally executed the exact verification/remainder-modulus.smt2 model using libz3 4.13.3.0: five UNSAT and two SAT controls. Git blob 36079bbd4a5c0f042db3617447e1ddfd94f7add8. This proves the abstract correction range under truncating-remainder bounds, not generated instruction correctness, full remainder semantics, or canonical error ABI.
+
+## Machine-word modulus correction
+
+Local libz3 4.13.3.0 executed verification/mod-word.smt2: 3 UNSAT, 2 SAT mutation controls. Model blob e1a1d7f03b7b400775cbf15317be470f986a1de3. This QF_BV model checks sign-aware 64-bit correction against 65-bit widened arithmetic under abstract truncating remainder bounds, including MIN divisor. It does not prove actual IDIV, instruction decoding, code generation, parser correctness or runtime fault precedence. Native CI is still required.
+
+Cross-backend parity obligations: compare checked division fault identity, truncating remainder sign, Euclidean modulus range, MIN/-1 special case, MIN divisor, and left-to-right fault precedence against each supported backend using the canonical spec and executed guests. Fixture exit statuses 70/71 are local to this backend; compare normalized semantic results, not raw exit status. All other backends remain unverified in this pass.
