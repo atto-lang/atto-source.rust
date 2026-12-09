@@ -69,3 +69,9 @@ jobs:
           cat add-sub.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > add-sub.expected
           diff -u add-sub.expected add-sub.out
+      - name: Verify signed multiplication fit model
+        run: |
+          z3 verification/mul-fit.smt2 > mul-fit.out
+          cat mul-fit.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mul-fit.expected
+          diff -u mul-fit.expected mul-fit.out

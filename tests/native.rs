@@ -190,3 +190,57 @@ fn named_remainder_native_differential() {
     assert_eq!(n,250);
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+#[test]
+fn nested_checked_arithmetic_against_independent_oracle() {
+    use atto_rust::arithmetic_reference::{checked, Fault, Operation};
+    use std::{fs, process::Command, os::unix::fs::PermissionsExt};
+    fn expr(op: Operation, a: &str, b: &str) -> String {
+        match op {
+            Operation::Add => format!("({a}) + ({b})"),
+            Operation::Sub => format!("({a}) - ({b})"),
+            Operation::Mul => format!("({a}) * ({b})"),
+            Operation::Div => format!("({a}) / ({b})"),
+            Operation::Rem => format!("Integer.rem({a}, {b})"),
+            Operation::Mod => format!("Integer.mod({a}, {b})"),
+        }
+    }
+    let dir=std::env::temp_dir().join(format!("atto-rust-nested-{}",std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let ops=[Operation::Add,Operation::Sub,Operation::Mul,Operation::Div,Operation::Rem,Operation::Mod];
+    let triples=[(i64::MIN,-1,0),(i64::MAX,1,-1),(-7,3,2),(0,0,1),(1,i64::MIN,-1)];
+    let mut count=0;
+    for (a,b,c) in triples {
+        for inner in ops { for outer in ops {
+            for left in [true,false] {
+                let (s,expected)=if left {
+                    (expr(outer,&expr(inner,&a.to_string(),&b.to_string()),&c.to_string()),
+                     checked(inner,a,b).and_then(|v|checked(outer,v,c)))
+                } else {
+                    (expr(outer,&a.to_string(),&expr(inner,&b.to_string(),&c.to_string())),
+                     checked(inner,b,c).and_then(|v|checked(outer,a,v)))
+                };
+                let src=source(&s);
+                let expected_eval=expected.map_err(|f|match f {Fault::Overflow=>Error::Overflow,Fault::DivisionByZero=>Error::DivisionByZero});
+                assert_eq!(evaluate(&parse(&src).unwrap()),expected_eval,"{src}");
+                let artifact=compile(&src).unwrap();
+                assert_eq!(artifact,compile(&src).unwrap(),"{src}");
+                let path=dir.join(format!("guest-{count}"));
+                fs::write(&path,artifact).unwrap();
+                fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
+                let out=Command::new(&path).output().unwrap();
+                match expected_eval {
+                    Ok(n)=>{assert_eq!(out.status.code(),Some(0),"{src}");assert_eq!(out.stdout,n.to_le_bytes(),"{src}");}
+                    Err(Error::Overflow)=>{assert_eq!(out.status.code(),Some(70),"{src}");assert!(out.stdout.is_empty(),"{src}");}
+                    Err(Error::DivisionByZero)=>{assert_eq!(out.status.code(),Some(71),"{src}");assert!(out.stdout.is_empty(),"{src}");}
+                    Err(e)=>panic!("unexpected error {e:?}"),
+                }
+                count+=1;
+            }
+        }}
+    }
+    assert_eq!(count,360);
+    fs::remove_dir_all(dir).unwrap();
+    println!("executed nested independent oracle guests: {count}");
+}

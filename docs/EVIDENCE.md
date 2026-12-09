@@ -41,3 +41,9 @@ Local libz3 4.13.3.0 executed verification/forward-relocation.smt2: 4 UNSAT and 
 Local libz3 4.13.3.0 returned 4 UNSAT and 2 SAT on the QF_BV model verification/add-sub-overflow.smt2 (Git blob 638effc4fcc73908341f0bfddd3849e42b79c4a4). Sign-based overflow predicates agree with widened 65-bit arithmetic for every pair of 64-bit inputs. The two SAT controls expose an incorrect subtraction sign rule and omitted overflow checks. This is a mathematical flag model, not a proof of x86 instruction encoding, flag lifetime, actual Rust or generated guest execution. Added exact solver CI gate. Shared parity obligation: all backends must report checked signed add/sub overflow distinctly, including operand ordering; no other backend tested here.
 
 Added host-reference comparisons for remainder/modulus using checked Rust operations, including explicit zero and MIN/-1 handling; not executed in Rust CI.
+
+## Multiplication representability and mixed arithmetic parity corpus
+
+Local libz3 4.13.3.0 actually returned 4 UNSAT and 2 SAT on verification/mul-fit.smt2, Git blob 49284eaa02e85fd4f27974e27736daf6398f0db4. This establishes the equivalence between sign extension, high-word overflow predicate and signed i64 range for an arbitrary 128-bit result; the exact operand multiplication checks are limited to 8-bit operands. This is not a 64-bit multiplier implementation proof, instruction proof or execution receipt.
+
+Added 360 planned nested native guest comparisons across all six checked arithmetic operations, both association directions and five boundary triples, using the independent checked Rust reference and exact fault identity. Also tests deterministic emitted bytes. These Rust and guest tests are NOT_EXECUTED. The corpus is suitable for normalized cross-backend comparison (value, overflow, division-by-zero), not evidence of cross-backend execution.
