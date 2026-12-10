@@ -147,11 +147,19 @@ jobs:
           python3 verification/conditional_corpus.py --list > conditional-corpus.json
           git rev-parse HEAD HEAD^{tree}
           sha256sum verification/conditional_corpus.py conditional-corpus.json target/release/attoc-rust
-          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust
+          set -o pipefail
+          python3 verification/receipt_gate.py --self-test
+          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust | tee conditional-receipt.jsonl
+          python3 verification/receipt_gate.py --receipt conditional-receipt.jsonl
       - name: Execute cross-backend adapter host self-tests
         run: |
           python3 verification/backend_adapters.py --self-test --cc "$(command -v gcc)"
           python3 verification/backend_adapters.py --self-test --cc "$(command -v clang)"
+      - name: Verify abstract fixture-mode identity
+        run: |
+          z3 verification/receipt-key.smt2 > receipt-key.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > receipt-key.expected
+          diff -u receipt-key.expected receipt-key.out
       - name: Verify exact conditional corpus and coverage gate
         run: |
           python3 verification/corpus_gate.py
