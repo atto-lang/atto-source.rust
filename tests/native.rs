@@ -2,6 +2,22 @@ use atto_rust::{compile, evaluate, parse, Error};
 
 fn source(e: &str) -> String { format!("pub fnc main(): int {{ return {e}; }}") }
 
+/// Linux runners can briefly report ETXTBSY when a just-written guest is
+/// executed (filesystem/security scanning keeps a write reference open).
+/// Retry that one transient error instead of turning it into a test failure.
+#[cfg(all(target_os="linux",target_arch="x86_64"))]
+fn run_guest(path: &std::path::Path) -> std::process::Output {
+    use std::time::Duration;
+    for _ in 0..100 {
+        match std::process::Command::new(path).output() {
+            Ok(out) => return out,
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("failed to execute {}: {e}", path.display()),
+        }
+    }
+    panic!("guest {} remained busy (ETXTBSY)", path.display());
+}
+
 #[test]
 fn rejected_before_artifact() {
     for s in ["actor A {}", "pub fnc main(): int { return 1 % 2; }",
@@ -25,7 +41,6 @@ fn deterministic_bytes() {
 #[test]
 fn native_differential() {
     use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
     use std::fs;
     let dir = std::env::temp_dir().join(format!("atto-rust-native-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
@@ -39,7 +54,7 @@ fn native_differential() {
                 let path = dir.join(format!("guest-{count}"));
                 fs::write(&path, compile(&s).unwrap()).unwrap();
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-                let output = Command::new(&path).output().unwrap();
+                let output = run_guest(&path);
                 match expected {
                     Ok(n) => { assert!(output.status.success(), "{s}"); assert_eq!(output.stdout, n.to_le_bytes(), "{s}"); }
                     Err(Error::Overflow) => { assert_eq!(output.status.code(), Some(70), "{s}"); assert!(output.stdout.is_empty()); }
@@ -54,7 +69,7 @@ fn native_differential() {
         let path = dir.join(format!("guest-{count}"));
         fs::write(&path, compile(&source(expr)).unwrap()).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let result = Command::new(&path).output().unwrap();
+        let result = run_guest(&path);
         match expected { Some(n) => { assert!(result.status.success()); assert_eq!(result.stdout,n.to_le_bytes()); }, None => assert_eq!(result.status.code(),Some(70)) }
         count += 1;
     }
@@ -94,7 +109,7 @@ fn cli_constant_and_negative_admission() {
         fs::write(&input,source(&value.to_string())).unwrap();
         let result=Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap();
         assert!(result.status.success(),"{:?}",result.stderr);
-        let result=Command::new(&output).output().unwrap();
+        let result=run_guest(&output);
         assert!(result.status.success()); assert_eq!(result.stdout,value.to_le_bytes());
         let before=fs::read(&output).unwrap();
         assert!(!Command::new(cli).arg("compile").arg(&input).arg("-o").arg(&output).output().unwrap().status.success());
@@ -112,7 +127,7 @@ fn cli_constant_and_negative_admission() {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn division_order_and_fault_precedence() {
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-division-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i,(expr,code,value)) in [
@@ -126,7 +141,7 @@ fn division_order_and_fault_precedence() {
         let path=dir.join(format!("guest-{i}"));
         fs::write(&path,compile(&source(expr)).unwrap()).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let result=Command::new(&path).output().unwrap();
+        let result=run_guest(&path);
         assert_eq!(result.status.code(),Some(code),"{expr}");
         match value { Some(n)=>assert_eq!(result.stdout,n.to_le_bytes(),"{expr}"), None=>assert!(result.stdout.is_empty(),"{expr}") }
     }
@@ -147,7 +162,7 @@ fn named_remainder_admission_and_host_reference() {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn named_remainder_native_differential() {
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-rem-mod-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     let xs=[i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
@@ -164,7 +179,7 @@ fn named_remainder_native_differential() {
         let path=dir.join(format!("guest-{n}"));
         fs::write(&path,compile(&s).unwrap()).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();
+        let out=run_guest(&path);
         match expected {
             Ok(v)=>{assert_eq!(out.status.code(),Some(0),"{expr}");assert_eq!(out.stdout,v.to_le_bytes(),"{expr}");},
             Err(code)=>{assert_eq!(out.status.code(),Some(code),"{expr}");assert!(out.stdout.is_empty(),"{expr}");}
@@ -195,7 +210,7 @@ fn named_remainder_native_differential() {
 #[test]
 fn nested_checked_arithmetic_against_independent_oracle() {
     use atto_rust::arithmetic_reference::{checked, Fault, Operation};
-    use std::{fs, process::Command, os::unix::fs::PermissionsExt};
+    use std::{fs, os::unix::fs::PermissionsExt};
     fn expr(op: Operation, a: &str, b: &str) -> String {
         match op {
             Operation::Add => format!("({a}) + ({b})"),
@@ -229,7 +244,7 @@ fn nested_checked_arithmetic_against_independent_oracle() {
                 let path=dir.join(format!("guest-{count}"));
                 fs::write(&path,artifact).unwrap();
                 fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-                let out=Command::new(&path).output().unwrap();
+                let out=run_guest(&path);
                 match expected_eval {
                     Ok(n)=>{assert_eq!(out.status.code(),Some(0),"{src}");assert_eq!(out.stdout,n.to_le_bytes(),"{src}");}
                     Err(Error::Overflow)=>{assert_eq!(out.status.code(),Some(70),"{src}");assert!(out.stdout.is_empty(),"{src}");}
@@ -262,7 +277,7 @@ fn optimized_admission_and_fault_fallback() {
 #[test]
 fn optimized_and_baseline_native_equivalence() {
     use atto_rust::compile_optimized;
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-opt-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     let xs=[i64::MIN,-1,0,1,i64::MAX];
@@ -280,7 +295,7 @@ fn optimized_and_baseline_native_equivalence() {
             let path=dir.join(format!("{label}-{count}"));
             fs::write(&path,bytes).unwrap();
             fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-            let out=Command::new(&path).output().unwrap();
+            let out=run_guest(&path);
             match &expected {
                 Ok(n)=>{assert_eq!(out.status.code(),Some(0),"{s}");assert_eq!(out.stdout,n.to_le_bytes(),"{s}");}
                 Err(Error::Overflow)=>{assert_eq!(out.status.code(),Some(70),"{s}");assert!(out.stdout.is_empty());}
@@ -349,7 +364,7 @@ fn runtime_val_admission_and_eager_faults() {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn runtime_val_native_cases() {
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-val-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i,(body,status,value)) in [
@@ -366,7 +381,7 @@ fn runtime_val_native_cases() {
         let path=dir.join(format!("guest-{i}"));
         fs::write(&path,compile(&src).unwrap()).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();
+        let out=run_guest(&path);
         assert_eq!(out.status.code(),Some(status),"{body}");
         if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}
         else {assert!(out.stdout.is_empty());}
@@ -402,7 +417,7 @@ fn value_if_admission() {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn value_if_native_selected_arm() {
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-if-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i,(expr,status,value)) in [
@@ -420,7 +435,7 @@ fn value_if_native_selected_arm() {
         let path=dir.join(format!("guest-{i}"));
         fs::write(&path,compile(&source(expr)).unwrap()).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();
+        let out=run_guest(&path);
         assert_eq!(out.status.code(),Some(status),"{expr}");
         if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}
         else {assert!(out.stdout.is_empty());}
@@ -431,7 +446,7 @@ fn value_if_native_selected_arm() {
 #[cfg(all(target_os="linux",target_arch="x86_64"))]
 #[test]
 fn cfg_phi_native_runtime_bindings(){
-    use std::{fs,process::Command,os::unix::fs::PermissionsExt};
+    use std::{fs,os::unix::fs::PermissionsExt};
     let dir=std::env::temp_dir().join(format!("atto-rust-cfg-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i,(body,status,value)) in [
@@ -449,7 +464,7 @@ fn cfg_phi_native_runtime_bindings(){
         assert_eq!(bytes,atto_rust::compile_optimized(&src).unwrap());
         let path=dir.join(format!("guest-{i}"));fs::write(&path,bytes).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        let out=Command::new(&path).output().unwrap();
+        let out=run_guest(&path);
         assert_eq!(out.status.code(),Some(status),"{body}");
         if status==0 {assert_eq!(out.stdout,value.to_le_bytes());}else{assert!(out.stdout.is_empty());}
     }
