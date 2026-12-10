@@ -630,3 +630,89 @@ mod bounded_phi_edge_oracle_tests {
         assert_eq!(stats, (683, 554, 27_060, 682));
     }
 }
+
+
+#[cfg(test)]
+mod phi_copy_byte_tests {
+    use super::*;
+
+    // Independently decode the restricted RBP-relative load/store form.
+    // Reject every other encoding and any displacement outside the slot frame.
+    fn decode(bytes: &[u8], slots: &mut [i64]) {
+        assert_eq!(bytes.len() % 14, 0);
+        for pair in bytes.chunks_exact(14) {
+            assert_eq!(&pair[..3], &[0x48, 0x8b, 0x85]);
+            assert_eq!(&pair[7..10], &[0x48, 0x89, 0x85]);
+            let index = |raw: &[u8]| {
+                let displacement = i32::from_le_bytes(raw.try_into().unwrap());
+                assert!(displacement >= 0 && displacement % 8 == 0);
+                let id = (displacement / 8) as usize;
+                assert!(id < MAX_TOKENS);
+                id
+            };
+            let src = index(&pair[3..7]);
+            let dst = index(&pair[10..14]);
+            let value = slots[src];
+            slots[dst] = value;
+        }
+    }
+
+    fn check(inputs: &[usize], cases: &mut usize, copies: &mut usize) {
+        let prefix = inputs.len() / 2;
+        let block = |defs, term| Block { defs, term };
+        let mut join = Vec::new();
+        for j in 0..prefix {
+            join.push(Def { id: 8 + j, value: Value::Phi {
+                ty: Ty::I64, edges: [(1, inputs[2*j]), (2, inputs[2*j+1])],
+            }});
+        }
+        let graph = vec![
+            block(vec![
+                Def { id: 0, value: Value::Literal(-39) },
+                Def { id: 1, value: Value::Literal(-22) },
+                Def { id: 2, value: Value::Literal(-5) },
+                Def { id: 3, value: Value::Boolean(true) },
+            ], Term::Branch { condition: 3, yes: 1, no: 2 }),
+            block(vec![], Term::Jump(3)),
+            block(vec![], Term::Jump(3)),
+            block(join, Term::Return(8)),
+        ];
+        assert!(verify(&graph).is_ok());
+        for edge in 0..2 {
+            let initial: Vec<i64> = (0..MAX_TOKENS).map(|i| i as i64 * 17 - 39).collect();
+            let mut expected = initial.clone();
+            for j in 0..prefix {
+                expected[8+j] = initial[inputs[2*j+edge]];
+            }
+            let mut bytes = Vec::new();
+            edge_copies(&graph, edge+1, 3, &mut bytes).unwrap();
+            assert_eq!(bytes.len(), 14*prefix);
+            let mut actual = initial;
+            decode(&bytes, &mut actual);
+            assert_eq!(actual, expected, "inputs={inputs:?}, edge={edge}");
+            *cases += 1;
+            *copies += prefix;
+        }
+    }
+
+    fn enumerate(prefix: usize, inputs: &mut Vec<usize>, cases: &mut usize, copies: &mut usize) {
+        if inputs.len() == prefix*2 {
+            check(inputs, cases, copies);
+            return;
+        }
+        for source in 0..3 {
+            inputs.push(source);
+            enumerate(prefix, inputs, cases, copies);
+            inputs.pop();
+        }
+    }
+
+    #[test]
+    fn emitted_phi_copy_prefix_matches_independent_snapshot() {
+        let (mut cases, mut copies) = (0, 0);
+        for prefix in 1..=4 {
+            enumerate(prefix, &mut Vec::new(), &mut cases, &mut copies);
+        }
+        assert_eq!((cases, copies), (14_760, 57_204));
+    }
+}
