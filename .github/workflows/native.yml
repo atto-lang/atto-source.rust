@@ -142,7 +142,10 @@ jobs:
           python3 verification/conditional_corpus.py --list > conditional-corpus.json
           git rev-parse HEAD HEAD^{tree}
           sha256sum verification/conditional_corpus.py conditional-corpus.json target/release/attoc-rust
-          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust
+          set -o pipefail
+          python3 verification/receipt_gate.py --self-test
+          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust | tee conditional-receipt.jsonl
+          python3 verification/receipt_gate.py --receipt conditional-receipt.jsonl
       - name: Execute cross-backend adapter host self-tests
         run: |
           python3 verification/backend_adapters.py --self-test --cc "$(command -v gcc)"
