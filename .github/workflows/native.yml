@@ -150,6 +150,11 @@ jobs:
         run: |
           python3 verification/backend_adapters.py --self-test --cc "$(command -v gcc)"
           python3 verification/backend_adapters.py --self-test --cc "$(command -v clang)"
+      - name: Verify abstract fixture-mode identity
+        run: |
+          z3 verification/receipt-key.smt2 > receipt-key.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > receipt-key.expected
+          diff -u receipt-key.expected receipt-key.out
       - name: Verify exact conditional corpus and coverage gate
         run: |
           python3 verification/corpus_gate.py
