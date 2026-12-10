@@ -121,6 +121,11 @@ jobs:
           z3 verification/phi-copy.smt2 > phi-copy.out
           printf 'unsat\nunsat\nunsat\nsat\n' > phi-copy.expected
           diff -u phi-copy.expected phi-copy.out
+      - name: Verify abstract slot frame boundary and nonoverlap
+        run: |
+          z3 verification/slot-frame-boundary.smt2 > slot-frame.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > slot-frame.expected
+          diff -u slot-frame.expected slot-frame.out
       - name: Verify abstract phi prefix induction step
         run: |
           z3 verification/phi-prefix-step.smt2 > phi-prefix.out
