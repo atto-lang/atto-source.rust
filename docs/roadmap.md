@@ -39,3 +39,7 @@ PR #1 provides direct constant leaf emission and negative admission; retain lite
 The scalar compiler now routes codegen through a private checked stack MIR with a single-result structural verifier. This is not CFG/SSA or an unbounded proof. Negative controls and exhaustive instruction-shape tests cover lengths 0–10. The 484-case widened host corpus includes division, which remains unsupported by the native compiler. CLI constant guests and negative no-artifact/overwrite checks preserve #1's semantic intent; the old raw leaf ABI and conflicting standalone CLI are not retained.
 
 Compiler facts must distinguish stable symbol identity from source revision, exact resolved edges from inference, and structural CFG from path feasibility. Index publication belongs to atto-index.rs (SQLite/AQL/MCP); the compiler producer owns checked facts. Preserve panic versus recoverable errors, actor quotas and memory telemetry, and invalidation on consumed private facts. No index implementation or formal proof is claimed.
+
+## Current checked-arithmetic draft
+
+PR #5 extends the trusted fixture path with checked division and named remainder/modulus. Source division and named arithmetic admission are candidates, not certified capabilities. Do not confuse this fixture error channel with the canonical typed error contract. Preserve independent source-to-native and model checks before moving to SSA, index export and actor support.

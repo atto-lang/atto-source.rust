@@ -3,16 +3,23 @@
 pub const MAX_SOURCE: usize = 4096;
 const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
+mod cfg;
 
 #[derive(Clone, Copy, Debug)]
-pub enum Op { Add, Sub, Mul }
+pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
 #[derive(Debug)]
 pub enum Expr {
     Int(i64),
+    Name(String),
+    Local(usize),
+    Block(Vec<Expr>, Box<Expr>),
+    Select(Predicate, Box<Expr>, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
 }
+#[derive(Debug)]
+pub enum Predicate { Bool(bool), Equal(Box<Expr>,Box<Expr>) }
 #[derive(Debug, PartialEq, Eq)]
-pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow }
+pub enum Error { Limit, Unsupported, Syntax, LiteralRange, Overflow, DivisionByZero, ConstOverflow, ConstDivisionByZero, UnknownName, DuplicateBinding }
 
 #[derive(Debug, PartialEq)]
 enum Token<'a> { Word(&'a str), Num(&'a str), Punct(u8) }
@@ -33,7 +40,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             i += 1;
             while i < b.len() && b[i].is_ascii_digit() { i += 1; }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*".contains(&b[i]) {
+        } else if b"():{};+-*/.,=".contains(&b[i]) {
             out.push(Token::Punct(b[i])); i += 1;
         } else { return Err(Error::Unsupported); }
         if out.len() > MAX_TOKENS { return Err(Error::Limit); }
@@ -50,10 +57,42 @@ impl<'a> Parser<'a> {
     }
     fn atom(&mut self, depth: usize) -> Result<Expr, Error> {
         if depth > MAX_DEPTH { return Err(Error::Limit); }
+        let head=if self.take(Token::Word("if")) {Some(false)}
+            else if self.take(Token::Word("ifnot")) || self.take(Token::Word("unless")) {Some(true)}
+            else {None};
+        if let Some(negated)=head {
+            let condition=if self.take(Token::Word("true")) {Predicate::Bool(true)}
+                else if self.take(Token::Word("false")) {Predicate::Bool(false)}
+                else {
+                    let a=self.expr(depth+1)?;
+                    self.require(Token::Word("eq"))?;
+                    let b=self.expr(depth+1)?;
+                    Predicate::Equal(Box::new(a),Box::new(b))
+                };
+            self.require(Token::Word("then"))?;
+            let yes=self.expr(depth+1)?;
+            self.require(Token::Word("else"))?;
+            let no=self.expr(depth+1)?;
+            self.require(Token::Word("fi"))?;
+            let (yes,no)=if negated {(no,yes)} else {(yes,no)};
+            return Ok(Expr::Select(condition,Box::new(yes),Box::new(no)));
+        }
         if self.take(Token::Punct(b'(')) {
             let e = self.expr(depth + 1)?;
             self.require(Token::Punct(b')'))?;
             return Ok(e);
+        }
+        if self.take(Token::Word("Integer")) {
+            self.require(Token::Punct(b'.'))?;
+            let op = if self.take(Token::Word("rem")) { Op::Rem }
+                else if self.take(Token::Word("mod")) { Op::Mod }
+                else { return Err(Error::Unsupported); };
+            self.require(Token::Punct(b'('))?;
+            let a = self.expr(depth + 1)?;
+            self.require(Token::Punct(b','))?;
+            let b = self.expr(depth + 1)?;
+            self.require(Token::Punct(b')'))?;
+            return Ok(Expr::Binary(op, Box::new(a), Box::new(b)));
         }
         let negative = self.take(Token::Punct(b'-'));
         match self.tokens.get(self.at) {
@@ -63,13 +102,21 @@ impl<'a> Parser<'a> {
                 self.at += 1;
                 Ok(Expr::Int(i64::try_from(signed).map_err(|_| Error::LiteralRange)?))
             }
+            Some(Token::Word(s)) if !negative && !reserved(s) => {
+                let name = (*s).to_owned();
+                self.at += 1;
+                Ok(Expr::Name(name))
+            }
             _ => Err(Error::Syntax),
         }
     }
     fn product(&mut self, depth: usize) -> Result<Expr, Error> {
         let mut e = self.atom(depth)?;
-        while self.take(Token::Punct(b'*')) {
-            e = Expr::Binary(Op::Mul, Box::new(e), Box::new(self.atom(depth)?));
+        loop {
+            let op = if self.take(Token::Punct(b'*')) { Op::Mul }
+                else if self.take(Token::Punct(b'/')) { Op::Div }
+                else { break };
+            e = Expr::Binary(op, Box::new(e), Box::new(self.atom(depth)?));
         }
         Ok(e)
     }
@@ -84,26 +131,173 @@ impl<'a> Parser<'a> {
         Ok(e)
     }
 }
-pub fn parse(source: &str) -> Result<Expr, Error> {
-    let mut p = Parser { tokens: lex(source)?, at: 0 };
-    if p.tokens.iter().any(|t| matches!(t, Token::Word(w) if !["pub","fnc","main","int","return"].contains(w))) {
-        return Err(Error::Unsupported);
+fn reserved(s: &str) -> bool {
+    matches!(s, "pub" | "fnc" | "main" | "int" | "return" | "Integer" |
+        "rem" | "mod" | "const" | "val" | "let" | "set" | "mut" | "true" | "false" |
+        "actor" | "class" | "struct" | "define" | "if" | "ifnot" | "unless" | "then" | "else" | "fi" | "eq" | "elif" | "while" | "end")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarType { I64 }
+
+#[derive(Debug)]
+struct HirExpr { ty: ScalarType, kind: HirKind }
+#[derive(Debug)]
+enum HirKind {
+    Literal(i64),
+    Constant { binding: usize, value: i64 },
+    Runtime { binding: usize, slot: usize },
+    Checked(Op, Box<HirExpr>, Box<HirExpr>),
+    Select(HirPredicate, Box<HirExpr>, Box<HirExpr>),
+}
+#[derive(Debug)]
+enum HirPredicate { Bool(bool), Equal(Box<HirExpr>,Box<HirExpr>) }
+#[derive(Debug)]
+struct ConstBinding { name: String, ty: ScalarType, value: BindingValue }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingValue { Const(i64), Runtime(usize) }
+struct HirProgram { bindings: Vec<ConstBinding>, runtime: Vec<HirExpr>, result: HirExpr }
+
+fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExpr, Error> {
+    let kind = match e {
+        Expr::Int(n) => HirKind::Literal(*n),
+        Expr::Name(name) => {
+            let (binding,b) = bindings.iter().enumerate().find(|(_,b)| b.name == *name)
+                .ok_or(Error::UnknownName)?;
+            if b.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+            match b.value {
+                BindingValue::Const(value)=>HirKind::Constant { binding, value },
+                BindingValue::Runtime(slot) if !in_const=>HirKind::Runtime { binding, slot },
+                BindingValue::Runtime(_)=>return Err(Error::Unsupported),
+            }
+        }
+        Expr::Local(_) | Expr::Block(_,_) => return Err(Error::Syntax),
+        Expr::Select(condition,yes,no)=>{
+            let condition=match condition {
+                Predicate::Bool(v)=>HirPredicate::Bool(*v),
+                Predicate::Equal(a,b)=>HirPredicate::Equal(
+                    Box::new(resolve(a,bindings,in_const)?),
+                    Box::new(resolve(b,bindings,in_const)?)),
+            };
+            HirKind::Select(condition,Box::new(resolve(yes,bindings,in_const)?),
+                Box::new(resolve(no,bindings,in_const)?))
+        }
+        Expr::Binary(op,a,b) => {
+            // The initial constexpr profile excludes named call syntax.
+            if in_const && matches!(op,Op::Rem | Op::Mod) { return Err(Error::Unsupported); }
+            let a=resolve(a,bindings,in_const)?;
+            let b=resolve(b,bindings,in_const)?;
+            if a.ty != ScalarType::I64 || b.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+            HirKind::Checked(*op,Box::new(a),Box::new(b))
+        }
+    };
+    Ok(HirExpr {ty:ScalarType::I64,kind})
+}
+
+// Erase typed constants only after validating their lexical binding identity.
+fn erase_hir(e:&HirExpr,bindings:&[ConstBinding])->Result<Expr,Error> {
+    if e.ty != ScalarType::I64 { return Err(Error::Unsupported); }
+    Ok(match &e.kind {
+        HirKind::Literal(n)=>Expr::Int(*n),
+        HirKind::Constant{binding,value}=>{
+            let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
+            if b.ty!=e.ty || b.value!=BindingValue::Const(*value) { return Err(Error::Syntax); }
+            Expr::Int(*value)
+        }
+        HirKind::Runtime{binding,slot}=>{
+            let b=bindings.get(*binding).ok_or(Error::UnknownName)?;
+            if b.ty!=e.ty || b.value!=BindingValue::Runtime(*slot) { return Err(Error::Syntax); }
+            Expr::Local(*slot)
+        }
+        HirKind::Select(condition,yes,no)=>{
+            let condition=match condition {
+                HirPredicate::Bool(v)=>Predicate::Bool(*v),
+                HirPredicate::Equal(a,b)=>Predicate::Equal(
+                    Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
+            };
+            Expr::Select(condition,Box::new(erase_hir(yes,bindings)?),Box::new(erase_hir(no,bindings)?))
+        }
+        HirKind::Checked(op,a,b)=>Expr::Binary(*op,
+            Box::new(erase_hir(a,bindings)?),Box::new(erase_hir(b,bindings)?)),
+    })
+}
+
+fn parse_hir(source:&str)->Result<HirProgram,Error> {
+    let mut p=Parser {tokens:lex(source)?,at:0};
+    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{')] { p.require(t)?; }
+    let mut bindings: Vec<ConstBinding>=Vec::new();
+    let mut runtime=Vec::new();
+    loop {
+        let is_const = if p.take(Token::Word("const")) { p.require(Token::Word("int"))?; true }
+        else if p.take(Token::Word("int")) { true }
+        else if p.take(Token::Word("val")) { p.take(Token::Word("int")); false }
+        else { break; };
+        let name=match p.tokens.get(p.at) {
+            Some(Token::Word(s)) if !reserved(s)=>(*s).to_owned(),
+            _=>return Err(Error::Syntax),
+        };
+        p.at+=1;
+        if bindings.iter().any(|b|b.name==name) { return Err(Error::DuplicateBinding); }
+        p.require(Token::Punct(b'='))?;
+        let init=p.expr(0)?;
+        p.require(Token::Punct(b';'))?;
+        let typed=resolve(&init,&bindings,is_const)?;
+        let value=if is_const {
+            let resolved=erase_hir(&typed,&bindings)?;
+            BindingValue::Const(evaluate(&resolved).map_err(|e|match e {
+                Error::Overflow=>Error::ConstOverflow,
+                Error::DivisionByZero=>Error::ConstDivisionByZero,
+                other=>other,
+            })?)
+        } else {
+            let slot=runtime.len();
+            runtime.push(typed);
+            BindingValue::Runtime(slot)
+        };
+        bindings.push(ConstBinding{name,ty:ScalarType::I64,value});
     }
-    for t in [Token::Word("pub"),Token::Word("fnc"),Token::Word("main"),Token::Punct(b'('),Token::Punct(b')'),Token::Punct(b':'),Token::Word("int"),Token::Punct(b'{'),Token::Word("return")] { p.require(t)?; }
-    let e = p.expr(0)?;
+    p.require(Token::Word("return"))?;
+    let result=p.expr(0)?;
     p.require(Token::Punct(b';'))?;
     p.require(Token::Punct(b'}'))?;
-    if p.at != p.tokens.len() { return Err(Error::Unsupported); }
-    Ok(e)
+    if p.at!=p.tokens.len() { return Err(Error::Unsupported); }
+    let result=resolve(&result,&bindings,false)?;
+    Ok(HirProgram{bindings,runtime,result})
+}
+
+pub fn parse(source:&str)->Result<Expr,Error> {
+    let program=parse_hir(source)?;
+    let result=erase_hir(&program.result,&program.bindings)?;
+    if program.runtime.is_empty() { return Ok(result); }
+    let initializers=program.runtime.iter().map(|e|erase_hir(e,&program.bindings))
+        .collect::<Result<Vec<_>,_>>()?;
+    Ok(Expr::Block(initializers,Box::new(result)))
 }
 // Independent wide-integer evaluator: not a native execution substitute.
 pub fn evaluate(e: &Expr) -> Result<i64, Error> {
+    if let Expr::Block(initializers,result)=e {
+        let mut locals=Vec::new();
+        for init in initializers { locals.push(evaluate_local(init,&locals)?); }
+        return evaluate_local(result,&locals);
+    }
+    evaluate_local(e,&[])
+}
+fn evaluate_local(e:&Expr,locals:&[i64])->Result<i64,Error> {
     match e {
         Expr::Int(n) => Ok(*n),
+        Expr::Name(_) => Err(Error::UnknownName),
+        Expr::Local(slot)=>locals.get(*slot).copied().ok_or(Error::UnknownName),
+        Expr::Block(_,_)=>Err(Error::Syntax),
+        Expr::Select(c,yes,no)=>{
+            let flag=match c {Predicate::Bool(v)=>*v,Predicate::Equal(a,b)=>evaluate_local(a,locals)?==evaluate_local(b,locals)?};
+            evaluate_local(if flag {yes} else {no},locals)
+        }
         Expr::Binary(op, a, b) => {
-            let a = i128::from(evaluate(a)?);
-            let b = i128::from(evaluate(b)?);
-            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b };
+            let a = i128::from(evaluate_local(a,locals)?);
+            let b = i128::from(evaluate_local(b,locals)?);
+            let n = match op { Op::Add => a + b, Op::Sub => a - b, Op::Mul => a * b, Op::Div => { if b == 0 { return Err(Error::DivisionByZero); } a / b },
+                Op::Rem => { if b == 0 { return Err(Error::DivisionByZero); } a % b },
+                Op::Mod => { if b == 0 { return Err(Error::DivisionByZero); } a.rem_euclid(b) } };
             i64::try_from(n).map_err(|_| Error::Overflow)
         }
     }
@@ -111,47 +305,226 @@ pub fn evaluate(e: &Expr) -> Result<i64, Error> {
 /// Checked stack MIR. An operation consumes two i64 values and may trap
 /// on overflow; there is exactly one successful result at termination.
 #[derive(Clone, Copy, Debug)]
-enum Inst { Const(i64), Checked(Op) }
-fn lower(e: &Expr, out: &mut Vec<Inst>) {
-    match e {
-        Expr::Int(n) => out.push(Inst::Const(*n)),
-        Expr::Binary(op, a, b) => { lower(a,out); lower(b,out); out.push(Inst::Checked(*op)); }
+enum Inst { Const(i64), Checked(Op), Load(usize), Save(usize) }
+// Explicit straight-line SSA: instruction index is the unique i64 definition ID.
+// This profile deliberately permits only stack-compatible, single-use operands.
+#[derive(Clone, Copy, Debug)]
+enum Ssa { Const(i64), Binary { op: Op, lhs: usize, rhs: usize } }
+fn lower_ssa(e: &Expr, out: &mut Vec<Ssa>) -> Result<usize, Error> {
+    if let Expr::Block(initializers,result)=e {
+        let mut locals=Vec::new();
+        for init in initializers { locals.push(lower_local_ssa(init,out,&locals)?); }
+        return lower_local_ssa(result,out,&locals);
     }
+    lower_local_ssa(e,out,&[])
+}
+fn lower_local_ssa(e:&Expr,out:&mut Vec<Ssa>,locals:&[usize])->Result<usize,Error> {
+    let inst = match e {
+        Expr::Int(n) => Ssa::Const(*n),
+        Expr::Name(_) => return Err(Error::UnknownName),
+        Expr::Local(slot)=>return locals.get(*slot).copied().ok_or(Error::UnknownName),
+        Expr::Block(_,_)=>return Err(Error::Syntax),
+        Expr::Select(..)=>return Err(Error::Unsupported),
+        Expr::Binary(op,a,b) => {
+            let lhs = lower_local_ssa(a,out,locals)?;
+            let rhs = lower_local_ssa(b,out,locals)?;
+            Ssa::Binary { op:*op,lhs,rhs }
+        }
+    };
+    if out.len() >= MAX_TOKENS { return Err(Error::Limit); }
+    let id = out.len();
+    out.push(inst);
+    Ok(id)
+}
+fn ssa_to_stack(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
+    if ssa.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let mut stack = Vec::new();
+    let mut code = Vec::new();
+    for (id,inst) in ssa.iter().enumerate() {
+        match *inst {
+            Ssa::Const(n) => code.push(Inst::Const(n)),
+            Ssa::Binary { op,lhs,rhs } => {
+                if lhs >= id || rhs >= id || lhs == rhs { return Err(Error::Syntax); }
+                if stack.pop() != Some(rhs) || stack.pop() != Some(lhs) { return Err(Error::Syntax); }
+                code.push(Inst::Checked(op));
+            }
+        }
+        stack.push(id);
+    }
+    if stack.as_slice() != [result] { return Err(Error::Syntax); }
+    verify(code)
+}
+#[cfg(test)]
+mod ssa_tests {
+    use super::*;
+    fn sub(lhs:usize,rhs:usize)->Ssa { Ssa::Binary {op:Op::Sub,lhs,rhs} }
+    #[test]
+    fn explicit_definition_order_and_fault_order() {
+        assert!(ssa_to_stack(&[Ssa::Const(8),Ssa::Const(3),sub(0,1)],2).is_ok());
+        for code in [
+            vec![sub(0,1)], // self / forward reference
+            vec![Ssa::Const(8),Ssa::Const(3),sub(1,0)], // reversed order
+            vec![Ssa::Const(8),Ssa::Const(3),sub(0,0)], // duplicate use
+            vec![Ssa::Const(8),Ssa::Const(3),sub(0,1),Ssa::Const(9),sub(0,3)], // consumed value
+            vec![Ssa::Const(8),Ssa::Const(3)], // extra live result
+        ] { assert!(ssa_to_stack(&code,code.len()-1).is_err()); }
+        assert!(ssa_to_stack(&[Ssa::Const(1)],1).is_err());
+        assert!(ssa_to_stack(&[],0).is_err());
+        assert!(ssa_to_stack(&vec![Ssa::Const(0);MAX_TOKENS+1],0).is_err());
+    }
+    #[test]
+    fn exhaust_single_binary_operand_pairs() {
+        for lhs in 0..=4 { for rhs in 0..=4 { for result in 0..=4 {
+            let code=[Ssa::Const(8),Ssa::Const(3),sub(lhs,rhs)];
+            assert_eq!(ssa_to_stack(&code,result).is_ok(),lhs==0 && rhs==1 && result==2);
+        }}}
+    }
+}
+// General straight-line SSA lowering: each definition has a unique immutable slot.
+fn ssa_to_slots(ssa:&[Ssa],result:usize)->Result<VerifiedMir,Error> {
+    if ssa.len()>MAX_TOKENS { return Err(Error::Limit); }
+    if result>=ssa.len() { return Err(Error::Syntax); }
+    let mut code=Vec::new();
+    for (id,inst) in ssa.iter().enumerate() {
+        match *inst {
+            Ssa::Const(n)=>code.push(Inst::Const(n)),
+            Ssa::Binary{op,lhs,rhs}=>{
+                if lhs>=id || rhs>=id { return Err(Error::Syntax); }
+                code.extend([Inst::Load(lhs),Inst::Load(rhs),Inst::Checked(op)]);
+            }
+        }
+        code.push(Inst::Save(id));
+    }
+    code.push(Inst::Load(result));
+    verify(code)
 }
 struct VerifiedMir(Vec<Inst>);
 fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
-    if code.len() > MAX_TOKENS { return Err(Error::Limit); }
+    let uses_slots=code.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_)));
+    let limit=if uses_slots {4*MAX_TOKENS+1} else {MAX_TOKENS};
+    if code.len() > limit { return Err(Error::Limit); }
     let mut depth = 0usize;
+    let mut published=0usize;
     for inst in &code {
-        match inst {
-            Inst::Const(_) => { depth += 1; if depth > MAX_TOKENS { return Err(Error::Limit); } }
+        match *inst {
+            Inst::Const(_) => { depth += 1; }
             Inst::Checked(_) => { if depth < 2 { return Err(Error::Syntax); } depth -= 1; }
+            Inst::Load(slot)=>{
+                if slot>=published {return Err(Error::Syntax);}
+                depth+=1;
+            }
+            Inst::Save(slot)=>{
+                if depth!=1 || slot!=published || slot>=MAX_TOKENS {return Err(Error::Syntax);}
+                depth=0;
+                published+=1;
+            }
         }
+        if depth>MAX_TOKENS {return Err(Error::Limit);}
     }
     if depth != 1 { return Err(Error::Syntax); }
     Ok(VerifiedMir(code))
 }
-fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>) {
-    for inst in &mir.0 {
-        match inst {
-            Inst::Const(n) => {
-                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
-                code.push(0x50); // push operand
-            }
-            Inst::Checked(op) => {
+// Patch only a forward short branch with a checked displacement.
+fn patch_forward8(code: &mut [u8], off: usize) -> Result<(), Error> {
+    let distance = code.len().checked_sub(off.checked_add(1).ok_or(Error::Limit)?).ok_or(Error::Limit)?;
+    let displacement = i8::try_from(distance).map_err(|_| Error::Limit)?;
+    *code.get_mut(off).ok_or(Error::Limit)? = displacement as u8;
+    Ok(())
+}
+// Validate the entire relocation before changing any byte.
+fn patch_forward32(code: &mut [u8], off: usize, target: usize) -> Result<(), Error> {
+    let end = off.checked_add(4).ok_or(Error::Limit)?;
+    if target >= code.len() { return Err(Error::Limit); }
+    let distance = target.checked_sub(end).ok_or(Error::Limit)?;
+    let rel = i32::try_from(distance).map_err(|_| Error::Limit)?;
+    let slot = code.get_mut(off..end).ok_or(Error::Limit)?;
+    slot.copy_from_slice(&rel.to_le_bytes());
+    Ok(())
+}
+fn emit_checked(op:&Op,code:&mut Vec<u8>,branches:&mut Vec<usize>,zero_branches:&mut Vec<usize>)->Result<(),Error> {
                 code.extend([0x58,0x59]); // pop right into rax, left into rcx
                 match op {
                     Op::Add => code.extend([0x48,0x01,0xc8]),
                     Op::Sub => code.extend([0x48,0x29,0xc1,0x48,0x89,0xc8]),
                     Op::Mul => code.extend([0x48,0x0f,0xaf,0xc1]),
+                    Op::Div => {
+                        // RAX = right, RCX = left. Swap for signed division.
+                        code.extend([0x48,0x91,0x48,0x85,0xc9,0x0f,0x84]);
+                        zero_branches.push(code.len()); code.extend([0;4]);
+                        // Unless divisor is -1, signed quotient cannot overflow.
+                        code.extend([0x48,0x83,0xf9,0xff,0x75,0]);
+                        let skip = code.len() - 1;
+                        code.extend([0x48,0xba]); code.extend(i64::MIN.to_le_bytes());
+                        code.extend([0x48,0x39,0xd0,0x0f,0x84]);
+                        branches.push(code.len()); code.extend([0;4]);
+                        patch_forward8(code, skip)?;
+                        // Sign-extend RAX into RDX:RAX; quotient in RAX.
+                        code.extend([0x48,0x99,0x48,0xf7,0xf9,0x50]);
+                        return Ok(());
+                    }
+                    Op::Rem | Op::Mod => {
+                        // RAX = dividend; RCX = divisor. Reject zero first.
+                        code.extend([0x48,0x91,0x48,0x85,0xc9,0x0f,0x84]);
+                        zero_branches.push(code.len()); code.extend([0;4]);
+                        // Any dividend modulo -1 is zero, even MIN. Bypass
+                        // signed division here to avoid its quotient overflow.
+                        code.extend([0x48,0x83,0xf9,0xff,0x75,0]);
+                        let nonunit = code.len()-1;
+                        code.extend([0x31,0xd2,0xeb,0]);
+                        let unit_done = code.len()-1;
+                        patch_forward8(code, nonunit)?;
+                        code.extend([0x48,0x99,0x48,0xf7,0xf9]);
+                        patch_forward8(code, unit_done)?;
+                        if matches!(op, Op::Mod) {
+                            // If remainder is negative, add |divisor| without
+                            // computing abs(MIN) in a signed register.
+                            code.extend([0x48,0x85,0xd2,0x79,0]);
+                            let nonnegative = code.len()-1;
+                            code.extend([0x48,0x85,0xc9,0x78,0]);
+                            let negative_divisor = code.len()-1;
+                            code.extend([0x48,0x01,0xca,0xeb,0]);
+                            let positive_done = code.len()-1;
+                            patch_forward8(code, negative_divisor)?;
+                            code.extend([0x48,0x29,0xca]);
+                            patch_forward8(code, positive_done)?;
+                            patch_forward8(code, nonnegative)?;
+                        }
+                        code.push(0x52); // publish RDX remainder
+                        return Ok(());
+                    }
                 }
                 code.extend([0x0f,0x80]); // jo rel32, before publishing result
                 branches.push(code.len()); code.extend([0;4]);
                 code.push(0x50);
+    Ok(())
+}
+fn emit(mir: &VerifiedMir, code: &mut Vec<u8>, branches: &mut Vec<usize>, zero_branches: &mut Vec<usize>) -> Result<(), Error> {
+    if mir.0.iter().any(|i|matches!(i,Inst::Load(_) | Inst::Save(_))) {
+        // Fixed bounded frame; RBP stays stable while operand pushes grow downward.
+        code.extend([0x48,0x81,0xec]);
+        code.extend(((MAX_TOKENS*8) as u32).to_le_bytes());
+        code.extend([0x48,0x89,0xe5]);
+    }
+    for inst in &mir.0 {
+        match inst {
+            Inst::Load(slot)=>{
+                code.extend([0x48,0x8b,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+                code.push(0x50);
             }
+            Inst::Save(slot)=>{
+                code.extend([0x58,0x48,0x89,0x85]);
+                code.extend(((*slot*8) as u32).to_le_bytes());
+            }
+            Inst::Const(n) => {
+                code.extend([0x48,0xb8]); code.extend(n.to_le_bytes());
+                code.push(0x50); // push operand
+            }
+            Inst::Checked(op) => emit_checked(op,code,branches,zero_branches)?,
         }
     }
     code.push(0x58); // sole verified result
+    Ok(())
 }
 #[cfg(test)]
 mod mir_tests {
@@ -182,24 +555,78 @@ fn put16(b: &mut [u8], off: usize, n: u16) { b[off..off+2].copy_from_slice(&n.to
 fn put32(b: &mut [u8], off: usize, n: u32) { b[off..off+4].copy_from_slice(&n.to_le_bytes()); }
 fn put64(b: &mut [u8], off: usize, n: u64) { b[off..off+8].copy_from_slice(&n.to_le_bytes()); }
 /// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
-/// exit 70 on checked arithmetic overflow; 74 on unsuccessful write.
+/// exit 70 on checked arithmetic overflow; 71 on zero divisor; 74 on unsuccessful write.
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
+    compile_with_folding(source, false)
+}
+
+/// Opt-in closed scalar folding; errors retain the exact baseline lowering.
+pub fn compile_optimized(source: &str) -> Result<Vec<u8>, Error> {
+    compile_with_folding(source, true)
+}
+
+fn checked_ssa_value(ssa: &[Ssa], result: usize) -> Result<i64, Error> {
+    use arithmetic_reference::{checked, Fault, Operation};
+    let mut values: Vec<i64> = Vec::new();
+    for inst in ssa {
+        let value = match *inst {
+            Ssa::Const(n) => n,
+            Ssa::Binary {op,lhs,rhs} => {
+                let op = match op {
+                    Op::Add=>Operation::Add, Op::Sub=>Operation::Sub,
+                    Op::Mul=>Operation::Mul, Op::Div=>Operation::Div,
+                    Op::Rem=>Operation::Rem, Op::Mod=>Operation::Mod,
+                };
+                checked(op,*values.get(lhs).ok_or(Error::Syntax)?,
+                    *values.get(rhs).ok_or(Error::Syntax)?).map_err(|fault| match fault {
+                        Fault::Overflow=>Error::Overflow,
+                        Fault::DivisionByZero=>Error::DivisionByZero,
+                    })?
+            }
+        };
+        values.push(value);
+    }
+    values.get(result).copied().ok_or(Error::Syntax)
+}
+
+fn fold_if_agreed(original: Result<i64, Error>, candidate: Result<i64, Error>, baseline: VerifiedMir) -> Result<VerifiedMir, Error> {
+    match (original,candidate) {
+        (Ok(a),Ok(b)) if a==b => verify(vec![Inst::Const(a)]),
+        _ => Ok(baseline),
+    }
+}
+
+// Emit structured selections only as whole result/arm expressions; the
+// straight-line verifier continues to reject selections inside arithmetic or
+// runtime initializer blocks until general CFG lowering is available.
+fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
     let e = parse(source)?;
     let mut code = Vec::new();
     let mut branches = Vec::new();
-    let mut instructions = Vec::new();
-    lower(&e, &mut instructions);
-    let mir = verify(instructions)?;
-    emit(&mir, &mut code, &mut branches);
+    let mut zero_branches = Vec::new();
+    if cfg::contains_selection(&e) {
+        cfg::emit_program(&e,&mut code,&mut branches,&mut zero_branches)?;
+    } else {
+    let mut ssa = Vec::new();
+    let result = lower_ssa(&e, &mut ssa)?;
+    cfg::validate_scalar(&ssa,result)?;
+    let runtime=matches!(&e,Expr::Block(_,_));
+    let mir = if runtime {ssa_to_slots(&ssa,result)?} else {ssa_to_stack(&ssa,result)?};
+    // Runtime locals retain their execution path until effect-aware folding is implemented.
+    let mir = if folding && !runtime {
+        fold_if_agreed(evaluate(&e), checked_ssa_value(&ssa,result), mir)?
+    } else { mir };
+    emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
+    }
     code.extend([0x50,0xb8,1,0,0,0,0xbf,1,0,0,0,0x48,0x89,0xe6,0xba,8,0,0,0,0x0f,0x05,
         0x48,0x83,0xf8,8,0x75,9,0x31,0xff,0xb8,60,0,0,0,0x0f,0x05,
         0xbf,74,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
     let overflow = code.len();
     code.extend([0xbf,70,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
-    for off in branches {
-        let rel = i32::try_from(overflow - (off + 4)).map_err(|_| Error::Limit)?;
-        code[off..off+4].copy_from_slice(&rel.to_le_bytes());
-    }
+    let zero = code.len();
+    code.extend([0xbf,71,0,0,0,0xb8,60,0,0,0,0x0f,0x05]);
+    for off in zero_branches { patch_forward32(&mut code, off, zero)?; }
+    for off in branches { patch_forward32(&mut code, off, overflow)?; }
     const HEADER: usize = 64 + 2 * 56;
     const BASE: u64 = 0x400000;
     let size = (HEADER + code.len()) as u64;
@@ -218,17 +645,19 @@ pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
 }
 
 /// Independent host arithmetic oracle, including division fault distinction.
-/// This API does not admit division in the source compiler.
+/// Independent of the source compiler's lowering.
 pub mod arithmetic_reference {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub enum Operation { Add, Sub, Mul, Div }
+    pub enum Operation { Add, Sub, Mul, Div, Rem, Mod }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Fault { Overflow, DivisionByZero }
     pub fn checked(op: Operation, a: i64, b: i64) -> Result<i64, Fault> {
-        if op == Operation::Div && b == 0 { return Err(Fault::DivisionByZero); }
+        if matches!(op, Operation::Div | Operation::Rem | Operation::Mod) && b == 0 { return Err(Fault::DivisionByZero); }
+        if matches!(op, Operation::Rem | Operation::Mod) && b == -1 { return Ok(0); }
         match op {
             Operation::Add => a.checked_add(b), Operation::Sub => a.checked_sub(b),
             Operation::Mul => a.checked_mul(b), Operation::Div => a.checked_div(b),
+            Operation::Rem => a.checked_rem(b), Operation::Mod => a.checked_rem_euclid(b),
         }.ok_or(Fault::Overflow)
     }
     #[cfg(test)]
@@ -237,10 +666,10 @@ pub mod arithmetic_reference {
         #[test]
         fn widened_oracle_and_fault_identity() {
             let xs = [i64::MIN,i64::MIN+1,-65536,-2,-1,0,1,2,65536,i64::MAX-1,i64::MAX];
-            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div] {
+            for a in xs { for b in xs { for op in [Operation::Add,Operation::Sub,Operation::Mul,Operation::Div,Operation::Rem,Operation::Mod] {
                 let (x,y) = (i128::from(a),i128::from(b));
-                let expected = if op == Operation::Div && b == 0 { Err(Fault::DivisionByZero) } else {
-                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y };
+                let expected = if matches!(op, Operation::Div | Operation::Rem | Operation::Mod) && b == 0 { Err(Fault::DivisionByZero) } else {
+                    let z = match op { Operation::Add=>x+y,Operation::Sub=>x-y,Operation::Mul=>x*y,Operation::Div=>x/y,Operation::Rem=>x%y,Operation::Mod=>x.rem_euclid(y) };
                     i64::try_from(z).map_err(|_| Fault::Overflow)
                 };
                 assert_eq!(checked(op,a,b),expected);
@@ -271,5 +700,197 @@ mod native_layout_tests {
             assert_eq!(u32_at(&bytes,124),6);
             assert_eq!(u64_at(&bytes,168),16);
         }
+    }
+}
+
+#[cfg(test)]
+mod admission_budget_tests {
+    use super::*;
+    #[test]
+    fn bounded_source_and_nesting() {
+        let wrap = |e: &str| format!("pub fnc main(): int {{ return {e}; }}");
+        assert_eq!(compile(&" ".repeat(MAX_SOURCE+1)), Err(Error::Limit));
+        let nested = format!("{}1{}", "(".repeat(MAX_DEPTH+1), ")".repeat(MAX_DEPTH+1));
+        assert_eq!(compile(&wrap(&nested)), Err(Error::Limit));
+        let long = vec!["1"; MAX_TOKENS].join("+");
+        assert_eq!(compile(&wrap(&long)), Err(Error::Limit));
+        assert_eq!(compile(&wrap("170141183460469231731687303715884105728")), Err(Error::LiteralRange));
+        assert_eq!(compile(&wrap("１")), Err(Error::Unsupported));
+    }
+    #[test]
+    fn short_forward_branch_bounds() {
+        let mut valid = vec![0; 128];
+        assert_eq!(patch_forward8(&mut valid, 0), Ok(()));
+        assert_eq!(valid[0], 127);
+        let mut invalid = vec![0; 129];
+        assert_eq!(patch_forward8(&mut invalid, 0), Err(Error::Limit));
+        assert_eq!(invalid[0], 0);
+        assert_eq!(patch_forward8(&mut invalid, usize::MAX), Err(Error::Limit));
+    }
+}
+
+#[cfg(test)]
+mod relocation_tests {
+    use super::*;
+    #[test]
+    fn forward32_is_exact_and_failure_atomic() {
+        for size in 5..=64 {
+            for off in 0..=size {
+                for target in 0..=size {
+                    let mut bytes = vec![0xa5; size];
+                    let before = bytes.clone();
+                    let result = patch_forward32(&mut bytes, off, target);
+                    let valid = off+4 <= target && target < size;
+                    assert_eq!(result.is_ok(), valid);
+                    if valid {
+                        assert_eq!(&bytes[..off], &before[..off]);
+                        assert_eq!(&bytes[off+4..], &before[off+4..]);
+                        let rel = i32::from_le_bytes(bytes[off..off+4].try_into().unwrap());
+                        assert_eq!(off+4+rel as usize,target);
+                    } else { assert_eq!(bytes,before); }
+                }
+            }
+        }
+        let mut bytes = [0xa5;8];
+        assert_eq!(patch_forward32(&mut bytes,usize::MAX,7),Err(Error::Limit));
+        assert_eq!(bytes,[0xa5;8]);
+    }
+}
+
+#[cfg(test)]
+mod ir_differential {
+    use super::*;
+    use arithmetic_reference::{checked, Fault, Operation};
+
+    fn apply(op: Op, a: i64, b: i64) -> Result<i64, Error> {
+        let op = match op {
+            Op::Add=>Operation::Add, Op::Sub=>Operation::Sub,
+            Op::Mul=>Operation::Mul, Op::Div=>Operation::Div,
+            Op::Rem=>Operation::Rem, Op::Mod=>Operation::Mod,
+        };
+        checked(op,a,b).map_err(|e| match e {
+            Fault::Overflow=>Error::Overflow,
+            Fault::DivisionByZero=>Error::DivisionByZero,
+        })
+    }
+
+    // Validate the entire IR before interpreting any arithmetic.
+    // The evaluator uses definition-indexed storage, not a stack.
+    fn eval_ssa(code: &[Ssa], result: usize) -> Result<i64, Error> {
+        ssa_to_stack(code,result)?;
+        let mut values: Vec<i64> = Vec::new();
+        for inst in code {
+            let value = match *inst {
+                Ssa::Const(n)=>n,
+                Ssa::Binary {op,lhs,rhs}=>{
+                    let a=*values.get(lhs).ok_or(Error::Syntax)?;
+                    let b=*values.get(rhs).ok_or(Error::Syntax)?;
+                    apply(op,a,b)?
+                }
+            };
+            values.push(value);
+        }
+        values.get(result).copied().ok_or(Error::Syntax)
+    }
+
+    fn eval_mir(mir: &VerifiedMir) -> Result<i64, Error> {
+        let mut stack=Vec::new();
+        let mut slots=Vec::new();
+        for inst in &mir.0 {
+            match *inst {
+                Inst::Const(n)=>stack.push(n),
+                Inst::Load(slot)=>stack.push(*slots.get(slot).ok_or(Error::Syntax)?),
+                Inst::Save(slot)=>{
+                    if slot!=slots.len() {return Err(Error::Syntax);}
+                    slots.push(stack.pop().ok_or(Error::Syntax)?);
+                }
+                Inst::Checked(op)=>{
+                    let b=stack.pop().ok_or(Error::Syntax)?;
+                    let a=stack.pop().ok_or(Error::Syntax)?;
+                    stack.push(apply(op,a,b)?);
+                }
+            }
+        }
+        match stack.as_slice() {
+            [n]=>Ok(*n),
+            _=>Err(Error::Syntax),
+        }
+    }
+
+    fn check(expr: &Expr) {
+        let mut ssa=Vec::new();
+        let result=lower_ssa(expr,&mut ssa).unwrap();
+        let mir=ssa_to_stack(&ssa,result).unwrap();
+        let expected=evaluate(expr);
+        assert_eq!(eval_ssa(&ssa,result),expected);
+        assert_eq!(eval_mir(&mir),expected);
+    }
+
+    fn binary(op: Op,a: Expr,b: Expr)->Expr {
+        Expr::Binary(op,Box::new(a),Box::new(b))
+    }
+
+    #[test]
+    fn exhaustive_nested_ir_correspondence() {
+        let ops=[Op::Add,Op::Sub,Op::Mul,Op::Div,Op::Rem,Op::Mod];
+        let xs=[i64::MIN,-1,0,1,i64::MAX];
+        let mut count=0;
+        for a in xs { for b in xs { for c in xs {
+            for inner in ops { for outer in ops {
+                check(&binary(outer,binary(inner,Expr::Int(a),Expr::Int(b)),Expr::Int(c)));
+                check(&binary(outer,Expr::Int(a),binary(inner,Expr::Int(b),Expr::Int(c))));
+                count+=2;
+            }}
+        }}}
+        assert_eq!(count,9000);
+    }
+
+    #[test]
+    fn competing_faults_and_invalid_ir() {
+        for source in [
+            "pub fnc main(): int { return (1 / 0) + (9223372036854775807 + 1); }",
+            "pub fnc main(): int { return (9223372036854775807 + 1) + (1 / 0); }",
+        ] { check(&parse(source).unwrap()); }
+        let invalid=[Ssa::Const(1),Ssa::Const(0),
+            Ssa::Binary{op:Op::Div,lhs:0,rhs:1},
+            Ssa::Binary{op:Op::Add,lhs:2,rhs:3}];
+        assert_eq!(eval_ssa(&invalid,3),Err(Error::Syntax));
+    }
+}
+
+#[cfg(test)]
+mod folding_policy_tests {
+    use super::*;
+    fn baseline() -> VerifiedMir { verify(vec![Inst::Const(2),Inst::Const(3),Inst::Checked(Op::Add)]).unwrap() }
+    #[test]
+    fn independent_agreement_required() {
+        assert_eq!(fold_if_agreed(Ok(5),Ok(5),baseline()).unwrap().0.len(),1);
+        for (a,b) in [(Ok(5),Ok(6)),(Err(Error::Overflow),Ok(0)),
+            (Ok(5),Err(Error::Overflow)),(Err(Error::DivisionByZero),Err(Error::DivisionByZero))] {
+            assert_eq!(fold_if_agreed(a,b,baseline()).unwrap().0.len(),3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reusable_ssa_tests {
+    use super::*;
+    #[test]
+    fn reusable_definitions_and_slot_checks() {
+        let code=[Ssa::Const(21),Ssa::Binary{op:Op::Add,lhs:0,rhs:0}];
+        assert!(ssa_to_slots(&code,1).is_ok());
+        assert_eq!(checked_ssa_value(&code,1),Ok(42));
+        assert!(ssa_to_slots(&[Ssa::Binary{op:Op::Add,lhs:0,rhs:0}],0).is_err());
+        assert!(verify(vec![Inst::Load(0)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(1),Inst::Load(1)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(0),Inst::Const(2),Inst::Save(0),Inst::Load(0)]).is_err());
+        assert!(verify(vec![Inst::Const(1),Inst::Save(0),Inst::Load(0)]).is_ok());
+    }
+    #[test]
+    fn exhaustive_prior_definition_pairs() {
+        for lhs in 0..=4 { for rhs in 0..=4 { for result in 0..=4 {
+            let code=[Ssa::Const(8),Ssa::Const(3),Ssa::Binary{op:Op::Sub,lhs,rhs}];
+            assert_eq!(ssa_to_slots(&code,result).is_ok(),lhs<2 && rhs<2 && result<3);
+        }}}
     }
 }

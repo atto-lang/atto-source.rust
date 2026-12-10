@@ -30,3 +30,116 @@ jobs:
           ./guest > guest.out
           test "$(od -An -td8 guest.out | tr -d '[:space:]')" = 20
           test "$(wc -c < guest.out)" = 8
+      - name: Verify abstract division guard model
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 -version
+          z3 verification/division-guards.smt2 > division-proof.out
+          cat division-proof.out
+          printf 'unsat\nunsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\nsat\n' > division-proof.expected
+          diff -u division-proof.expected division-proof.out
+      - name: Verify abstract remainder and modulus model
+        run: |
+          z3 verification/remainder-modulus.smt2 > remainder-proof.out
+          cat remainder-proof.out
+          printf 'unsat\nunsat\nunsat\nunsat\nunsat\nsat\nsat\n' > remainder-proof.expected
+          diff -u remainder-proof.expected remainder-proof.out
+      - name: Verify machine-word modulus correction
+        run: |
+          z3 verification/mod-word.smt2 > mod-word.out
+          cat mod-word.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > mod-word.expected
+          diff -u mod-word.expected mod-word.out
+      - name: Verify abstract stack MIR transition
+        run: |
+          z3 verification/mir-stack.smt2 > mir-stack.out
+          cat mir-stack.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mir-stack.expected
+          diff -u mir-stack.expected mir-stack.out
+      - name: Verify abstract forward relocation bounds
+        run: |
+          z3 verification/forward-relocation.smt2 > relocation.out
+          cat relocation.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > relocation.expected
+          diff -u relocation.expected relocation.out
+      - name: Verify signed addition and subtraction overflow flags
+        run: |
+          z3 verification/add-sub-overflow.smt2 > add-sub.out
+          cat add-sub.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > add-sub.expected
+          diff -u add-sub.expected add-sub.out
+      - name: Verify signed multiplication fit model
+        run: |
+          z3 verification/mul-fit.smt2 > mul-fit.out
+          cat mul-fit.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > mul-fit.expected
+          diff -u mul-fit.expected mul-fit.out
+      - name: Verify straight-line SSA admission model
+        run: |
+          z3 verification/ssa-order.smt2 > ssa-order.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > ssa-order.expected
+          diff -u ssa-order.expected ssa-order.out
+      - name: Verify abstract first-fault composition
+        run: |
+          z3 verification/fault-order.smt2 > fault-order.out
+          cat fault-order.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fault-order.expected
+          diff -u fault-order.expected fault-order.out
+      - name: Verify abstract folding admission
+        run: |
+          z3 verification/fold-policy.smt2 > fold-policy.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > fold-policy.expected
+          diff -u fold-policy.expected fold-policy.out
+      - name: Verify abstract constant admission
+        run: |
+          z3 verification/const-order.smt2 > const-order.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > const-order.expected
+          diff -u const-order.expected const-order.out
+      - name: Verify reusable SSA slot admission
+        run: |
+          z3 verification/val-slot-order.smt2 > val-slot.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > val-slot.expected
+          diff -u val-slot.expected val-slot.out
+      - name: Verify abstract CFG dominance join
+        run: |
+          z3 verification/cfg-dominance.smt2 > cfg-dominance.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > cfg-dominance.expected
+          diff -u cfg-dominance.expected cfg-dominance.out
+      - name: Verify abstract selected branch outcome
+        run: |
+          z3 verification/branch-selection.smt2 > branch-selection.out
+          printf 'unsat\nunsat\nunsat\nsat\nsat\n' > branch-selection.expected
+          diff -u branch-selection.expected branch-selection.out
+      - name: Verify abstract two-edge phi admission
+        run: |
+          z3 verification/phi-edge.smt2 > phi-edge.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > phi-edge.expected
+          diff -u phi-edge.expected phi-edge.out
+      - name: Verify abstract SSA phi edge copies
+        run: |
+          z3 verification/phi-copy.smt2 > phi-copy.out
+          printf 'unsat\nunsat\nunsat\nsat\n' > phi-copy.expected
+          diff -u phi-copy.expected phi-copy.out
+      - name: Verify abstract forward CFG progress and phi selection
+        run: |
+          z3 verification/cfg-progress.smt2 > cfg-progress.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > cfg-progress.expected
+          diff -u cfg-progress.expected cfg-progress.out
+      - name: Execute conditional corpus through candidate CLI
+        run: |
+          python3 verification/conditional_corpus.py --self-test
+          python3 verification/conditional_corpus.py --list > conditional-corpus.json
+          git rev-parse HEAD HEAD^{tree}
+          sha256sum verification/conditional_corpus.py conditional-corpus.json target/release/attoc-rust
+          python3 verification/conditional_corpus.py --compiler target/release/attoc-rust
+      - name: Execute cross-backend adapter host self-tests
+        run: |
+          python3 verification/backend_adapters.py --self-test --cc "$(command -v gcc)"
+          python3 verification/backend_adapters.py --self-test --cc "$(command -v clang)"
+      - name: Verify exact conditional corpus and coverage gate
+        run: |
+          python3 verification/corpus_gate.py
+          z3 verification/corpus-coverage.smt2 > corpus-coverage.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > corpus-coverage.expected
+          diff -u corpus-coverage.expected corpus-coverage.out
