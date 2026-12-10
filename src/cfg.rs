@@ -801,3 +801,47 @@ mod phi_copy_byte_tests {
         assert_eq!(cases, 162);
     }
 }
+
+
+#[cfg(test)]
+mod bounded_relocation_validation {
+    use super::*;
+
+    #[test]
+    fn decoded_forward_relocation_agrees_with_boundary_oracle() {
+        let (mut cases, mut accepted) = (0, 0);
+        for size in 5usize..=32 {
+            for off in 0..=size-4 {
+                for delta in -2i32..=size as i32 {
+                    for target in 0..=size {
+                        for marker in [false, true] {
+                            let mut bytes = vec![0xcc; size];
+                            if marker && target < size { bytes[target] = 0x90; }
+                            bytes[off..off+4].copy_from_slice(&delta.to_le_bytes());
+                            let expected = marker && target < size
+                                && target.checked_sub(off+4) == usize::try_from(delta).ok()
+                                && delta >= 0;
+                            assert_eq!(verify_rel32(&bytes,off,target).is_ok(), expected,
+                                "size={size}, off={off}, delta={delta}, target={target}, marker={marker}");
+                            cases += 1;
+                            accepted += usize::from(expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!((cases, accepted), (570_360, 4_060));
+    }
+
+    #[test]
+    fn relocation_extreme_offsets_and_signed_words_fail_closed() {
+        let mut bytes = [0x90; 12];
+        for delta in [i32::MIN, i32::MAX, -1] {
+            bytes[1..5].copy_from_slice(&delta.to_le_bytes());
+            assert!(verify_rel32(&bytes,1,9).is_err());
+        }
+        assert!(verify_rel32(&bytes,usize::MAX,9).is_err());
+        assert!(verify_rel32(&bytes,10,9).is_err());
+        assert!(verify_rel32(&bytes,1,usize::MAX).is_err());
+    }
+}
