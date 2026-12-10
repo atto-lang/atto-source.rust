@@ -1,0 +1,47 @@
+; Abstract single-space admission: two carriers, one serialized request.
+; Model assumes atomic transition and nonwrapping generation advancement.
+(set-logic QF_LIA)
+(declare-const owner Int)
+(declare-const gen Int)
+(declare-const caller Int)
+(declare-const ticket Int)
+(declare-const acquire Bool)
+(assert (and (<= 0 owner) (<= owner 2) (<= 1 caller) (<= caller 2)))
+(assert (and (<= 0 gen) (<= 0 ticket)))
+(define-fun admit () Bool (and acquire (= owner 0) (= ticket gen)))
+(define-fun release () Bool (and (not acquire) (= caller owner) (= ticket gen)))
+(define-fun next-owner () Int (ite admit caller (ite release 0 owner)))
+(define-fun next-gen () Int (ite release (+ gen 1) gen))
+; Busy space cannot admit another carrier.
+(push)
+(assert (and (> owner 0) admit))
+(check-sat)
+(pop)
+; An accepted acquisition has one owner and preserves the generation.
+(push)
+(assert admit)
+(assert (or (not (= next-owner caller)) (not (= next-gen gen))))
+(check-sat)
+(pop)
+; A stale or wrong-carrier release cannot change the state.
+(push)
+(assert (and (not acquire) (or (not (= ticket gen)) (not (= caller owner)))))
+(assert (or (not (= next-owner owner)) (not (= next-gen gen))))
+(check-sat)
+(pop)
+; Valid release advances generation and invalidates old tickets.
+(push)
+(assert release)
+(assert (or (not (= next-owner 0)) (= ticket next-gen)))
+(check-sat)
+(pop)
+; Mutation: ignoring busy owner admits a second carrier.
+(push)
+(assert (and acquire (> owner 0) (not (= caller owner)) (= ticket gen)))
+(check-sat)
+(pop)
+; Mutation: ignoring generation accepts a stale release by the same carrier.
+(push)
+(assert (and (not acquire) (= caller owner) (< ticket gen)))
+(check-sat)
+(pop)

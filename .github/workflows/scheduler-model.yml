@@ -1,0 +1,28 @@
+name: Scheduler abstract verification
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  scheduler-model:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Verify candidate and solver
+        run: |
+          test "$(git rev-parse HEAD)" = '${{ github.event.pull_request.head.sha || github.sha }}'
+          sudo apt-get update
+          sudo apt-get install -y z3
+          z3 -version
+      - name: Check lease models and negative controls
+        run: |
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > expected
+          for model in verification/single-space-lease.smt2 verification/lease-exhaustion.smt2; do
+            sha256sum "$model"
+            z3 "$model" > observed
+            cat observed
+            diff -u expected observed
+          done
