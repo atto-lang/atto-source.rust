@@ -1,0 +1,56 @@
+; Induction step for sequential copies of a phi prefix on one selected edge.
+; Abstract slot arrays, not a proof of CFG admission or native instructions.
+; Every source is disjoint from every destination, and destinations are unique.
+(set-logic QF_AUFLIA)
+(declare-const initial (Array Int Int))
+(declare-const current (Array Int Int))
+(declare-const src Int)
+(declare-const dst Int)
+(declare-const tracked Int)
+(declare-const prior-src Int)
+(define-fun after () (Array Int Int) (store current dst (select current src)))
+; New selected source still contains its pre-prefix value.
+(assert (= (select current src) (select initial src)))
+(assert (distinct src dst))
+; Base: zero copies leave any tracked slot unchanged.
+(push)
+(assert (= current initial))
+(assert (distinct tracked dst))
+(assert (not (= (select after tracked) (select initial tracked))))
+(check-sat)
+(pop)
+; Step: publish the new destination from the pre-prefix snapshot.
+(push)
+(assert (not (= (select after dst) (select initial src))))
+(check-sat)
+(pop)
+; Step: preserve an already published distinct destination.
+(push)
+(assert (distinct tracked dst))
+(assert (= (select current tracked) (select initial prior-src)))
+(assert (not (= (select after tracked) (select initial prior-src))))
+(check-sat)
+(pop)
+; Step: preserve every source and every other unmodified slot.
+(push)
+(assert (distinct tracked dst))
+(assert (= (select current tracked) (select initial tracked)))
+(assert (not (= (select after tracked) (select initial tracked))))
+(check-sat)
+(pop)
+; Mutation: a repeated destination can destroy a prior publication.
+(push)
+(assert (= tracked dst))
+(assert (= (select current tracked) (select initial prior-src)))
+(assert (distinct (select initial prior-src) (select initial src)))
+(assert (not (= (select after tracked) (select initial prior-src))))
+(check-sat)
+(pop)
+; Mutation: a destination that aliases a future source can clobber it.
+(push)
+(assert (= tracked dst))
+(assert (= (select current tracked) (select initial tracked)))
+(assert (distinct (select initial tracked) (select initial src)))
+(assert (not (= (select after tracked) (select initial tracked))))
+(check-sat)
+(pop)
