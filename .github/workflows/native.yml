@@ -131,6 +131,11 @@ jobs:
           z3 verification/phi-prefix-step.smt2 > phi-prefix.out
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > phi-prefix.expected
           diff -u phi-prefix.expected phi-prefix.out
+      - name: Verify abstract relocation validation
+        run: |
+          z3 verification/rel32-validator.smt2 > rel32-validator.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > rel32-validator.expected
+          diff -u rel32-validator.expected rel32-validator.out
       - name: Verify abstract forward CFG progress and phi selection
         run: |
           z3 verification/cfg-progress.smt2 > cfg-progress.out
