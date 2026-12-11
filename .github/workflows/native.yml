@@ -27,6 +27,10 @@ jobs:
           target/release/attoc-rust compile tests/fixtures/scalar.atto -o guest
           sha256sum guest
           readelf -lW guest
+          test "$(readelf -hW guest | awk '/Type:/{print $2}')" = "EXEC"
+          ! readelf -lW guest | grep -qE 'INTERP|DYNAMIC'
+          ! readelf -SW guest | grep -qE '\.(interp|dynamic|dynsym|dynstr|rela|rel)'
+          ! ldd guest 2>&1 | grep -q '=>'
           ./guest > guest.out
           test "$(od -An -td8 guest.out | tr -d '[:space:]')" = 20
           test "$(wc -c < guest.out)" = 8

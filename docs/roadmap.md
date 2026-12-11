@@ -24,7 +24,9 @@ Use the normative atto-index-facts-v1 unit protocol, not a second database or re
 
 ## Stage 3 — ownership and runtime
 
-Use typestate and capability handles in a safe Rust core; separately review any unsafe/FFI boundaries. Verify actor generation, heap isolation, Sendable transfer, leases, cancellation, exactly-once cleanup and bounded mailboxes. Rust Send alone is not proof of guest isolation. Untrusted native execution requires an independent safety boundary or process isolation.
+Use typestate and capability handles in a safe Rust core; separately review any unsafe/FFI boundaries. Verify actor generation, heap isolation, Sendable transfer, leases, cancellation, exactly-once cleanup and bounded mailboxes. Rust Send alone is not proof of guest isolation. Untrusted native execution requires an independent safety boundary or process isolation. The single-threaded-per-space target additionally requires checked deadlock, race and starvation obligations; the abstract models and gates are recorded in [AOT_AND_CONCURRENCY_SAFETY.md](AOT_AND_CONCURRENCY_SAFETY.md), with runtime execution still unverified.
+
+Sealed AOT is part of the admission contract at every stage: a source that cannot be compiled whole-program to a static loader-free image must fail closed before emission, never fall back to an interpreter or JIT. Stage-0 checks enforce the static ELF shape; broader language AOT remains unproven.
 
 ## Stage 4 — verification and parity
 

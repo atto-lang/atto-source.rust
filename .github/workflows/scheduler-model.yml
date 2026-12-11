@@ -26,3 +26,12 @@ jobs:
             cat observed
             diff -u expected observed
           done
+      - name: Check race, deadlock and starvation models
+        run: |
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > expected-concurrency
+          for model in verification/race-freedom.smt2 verification/deadlock-freedom.smt2 verification/starvation-freedom.smt2; do
+            sha256sum "$model"
+            z3 "$model" > observed-concurrency
+            cat observed-concurrency
+            diff -u expected-concurrency observed-concurrency
+          done

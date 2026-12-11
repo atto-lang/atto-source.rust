@@ -18,6 +18,8 @@ Agent queries: resolve_symbol, actor_crossing_audit, pipeline_slice, impact_and_
 
 Host Rust safety does not establish guest memory safety. Track checked arithmetic, ownership conservation, cleanup on every exit, actor quota and generation invariants, mailbox linearizability and unsafe obligations. Require executed exact-head guest receipts and negative controls; distinguish passed, failed, unsupported and not executed. Use Rust tests, Kani bounded proofs, Loom modeled concurrency and independently checked SMT obligations. Record proof scope and negative controls. No unsupported feature is silently admitted. No claims of full AOT or zero GC before evidence.
 
+Sealed AOT is checked structurally: every admitted source must emit a static `ET_EXEC` image with no interpreter, dynamic section or loader dependency, and CI verifies this with `readelf`/`ldd` in addition to executing the guest. Scheduler safety has dedicated abstract obligations for race freedom, deadlock freedom and starvation freedom alongside the generation-fenced lease models; see [AOT_AND_CONCURRENCY_SAFETY.md](AOT_AND_CONCURRENCY_SAFETY.md). These are models and stage-0 artifact checks, not runtime certification.
+
 ## Milestones
 
 0. Checked scalar host reference, bounded parser, typed IR, direct x86-64 native object emission, positive/negative native guests.
