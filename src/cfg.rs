@@ -459,3 +459,86 @@ mod independent_cfg {
         assert!(verify_rel32(&code,usize::MAX,9).is_err());
     }
 }
+
+
+#[cfg(test)]
+mod bounded_path_oracle_tests {
+    use super::*;
+
+    // Enumerate paths instead of reproducing the verifier's predecessor
+    // intersection algorithm. Forward edges guarantee termination.
+    fn paths(adj: &[Vec<usize>], node: usize, mask: u64, seen: &mut [Vec<u64>]) {
+        let mask = mask | (1u64 << node);
+        seen[node].push(mask);
+        for &next in &adj[node] {
+            paths(adj, next, mask, seen);
+        }
+    }
+
+    fn check_graph(adj: &[Vec<usize>], stats: &mut (usize, usize, usize)) {
+        let n = adj.len();
+        let mut seen = vec![Vec::new(); n];
+        paths(adj, 0, 0, &mut seen);
+        let reachable = seen.iter().all(|p| !p.is_empty());
+        stats.0 += 1;
+        stats.2 += usize::from(reachable);
+        for use_block in 0..n {
+            for def_block in 0..n {
+                let expected = reachable
+                    && seen[use_block].iter().all(|mask| mask & (1u64 << def_block) != 0);
+                let blocks: Vec<Block> = adj.iter().enumerate().map(|(i, edges)| {
+                    let mut defs = vec![
+                        Def { id: 2 * i, value: Value::Int },
+                        Def { id: 2 * i + 1, value: Value::Bool },
+                    ];
+                    if i == use_block {
+                        defs.push(Def {
+                            id: 2 * n,
+                            value: Value::Checked(2 * def_block, 2 * i),
+                        });
+                    }
+                    let term = match edges.as_slice() {
+                        [] => Term::Return(2 * i),
+                        [target] => Term::Jump(*target),
+                        [yes, no] => Term::Branch { condition: 2 * i + 1, yes: *yes, no: *no },
+                        _ => unreachable!(),
+                    };
+                    Block { defs, term }
+                }).collect();
+                assert_eq!(verify(&blocks).is_ok(), expected,
+                    "graph={adj:?}, def={def_block}, use={use_block}");
+                stats.1 += 1;
+            }
+        }
+    }
+
+    fn enumerate(n: usize, adj: &mut Vec<Vec<usize>>, stats: &mut (usize, usize, usize)) {
+        let i = adj.len();
+        if i == n {
+            check_graph(adj, stats);
+            return;
+        }
+        adj.push(vec![]);
+        enumerate(n, adj, stats);
+        adj.pop();
+        for a in i + 1..n {
+            adj.push(vec![a]);
+            enumerate(n, adj, stats);
+            adj.pop();
+            for b in a + 1..n {
+                adj.push(vec![a, b]);
+                enumerate(n, adj, stats);
+                adj.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn all_forward_graphs_through_five_blocks_match_path_oracle() {
+        let mut stats = (0, 0, 0);
+        for n in 1..=5 {
+            enumerate(n, &mut Vec::new(), &mut stats);
+        }
+        assert_eq!(stats, (683, 16_377, 101));
+    }
+}
