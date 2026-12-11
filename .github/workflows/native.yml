@@ -121,6 +121,11 @@ jobs:
           z3 verification/phi-copy.smt2 > phi-copy.out
           printf 'unsat\nunsat\nunsat\nsat\n' > phi-copy.expected
           diff -u phi-copy.expected phi-copy.out
+      - name: Verify abstract phi prefix induction step
+        run: |
+          z3 verification/phi-prefix-step.smt2 > phi-prefix.out
+          printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > phi-prefix.expected
+          diff -u phi-prefix.expected phi-prefix.out
       - name: Verify abstract forward CFG progress and phi selection
         run: |
           z3 verification/cfg-progress.smt2 > cfg-progress.out
