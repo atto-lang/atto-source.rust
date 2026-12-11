@@ -683,6 +683,7 @@ pub mod arithmetic_reference {
 #[cfg(test)]
 mod native_layout_tests {
     use super::*;
+    fn u16_at(bytes: &[u8], n: usize) -> u16 { u16::from_le_bytes(bytes[n..n+2].try_into().unwrap()) }
     fn u32_at(bytes: &[u8], n: usize) -> u32 { u32::from_le_bytes(bytes[n..n+4].try_into().unwrap()) }
     fn u64_at(bytes: &[u8], n: usize) -> u64 { u64::from_le_bytes(bytes[n..n+8].try_into().unwrap()) }
     #[test]
@@ -699,6 +700,62 @@ mod native_layout_tests {
             assert_eq!(u32_at(&bytes,120),0x6474e551);
             assert_eq!(u32_at(&bytes,124),6);
             assert_eq!(u64_at(&bytes,168),16);
+        }
+    }
+    // Sealed AOT means a whole-program ET_EXEC image with no interpreter,
+    // dynamic loader, dynamic section or relocation dependency. Unsupported
+    // constructs are rejected before emission, so every admitted source has
+    // this property; the check covers every lowering path.
+    #[test]
+    fn every_artifact_is_static_aot_without_loader_or_dynamic_section() {
+        let sources = [
+            "return 0;",
+            "return 2+3*4;",
+            "return 9223372036854775807+1;",
+            "return -7/3;",
+            "return Integer.rem(-7,3);",
+            "return Integer.mod(-7,3);",
+            "return if true then 42 else 1/0 fi;",
+            "val x=if false then 1/0 else 21 fi; return x+1;",
+        ];
+        for body in sources {
+            let text = format!("pub fnc main(): int {{ {body} }}");
+            for bytes in [compile(&text).unwrap(), compile_optimized(&text).unwrap()] {
+                assert_eq!(&bytes[..16],
+                    b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+                assert_eq!(u16_at(&bytes,16),2, "e_type must be ET_EXEC");
+                assert_eq!(u16_at(&bytes,18),62, "e_machine must be x86-64");
+                assert_eq!(u32_at(&bytes,20),1);
+                assert_eq!(u64_at(&bytes,32),64);
+                assert_eq!(u64_at(&bytes,40),0, "no section headers");
+                assert_eq!(u16_at(&bytes,52),64);
+                assert_eq!(u16_at(&bytes,54),56);
+                assert_eq!(u16_at(&bytes,56),2);
+                assert_eq!(u16_at(&bytes,58),0);
+                assert_eq!(u16_at(&bytes,60),0);
+                assert_eq!(u16_at(&bytes,62),0);
+                let load = 64;
+                let stack = 120;
+                assert_eq!(u32_at(&bytes,load),1, "first phdr is PT_LOAD");
+                assert_eq!(u32_at(&bytes,load+4),5, "RX only");
+                assert_eq!(u64_at(&bytes,load+8),0);
+                assert_eq!(u64_at(&bytes,load+16),0x400000);
+                assert_eq!(u64_at(&bytes,load+24),0x400000);
+                assert_eq!(u64_at(&bytes,load+32),bytes.len() as u64);
+                assert_eq!(u64_at(&bytes,load+40),bytes.len() as u64);
+                assert_eq!(u64_at(&bytes,load+48),4096);
+                assert_eq!(u32_at(&bytes,stack),0x6474e551, "PT_GNU_STACK");
+                assert_eq!(u32_at(&bytes,stack+4),6, "non-executable stack");
+                assert_eq!(u64_at(&bytes,stack+48),16);
+                // The only program headers are PT_LOAD and PT_GNU_STACK;
+                // PT_INTERP (3) and PT_DYNAMIC (2) would require a loader.
+                for ph in [load, stack] {
+                    let kind = u32_at(&bytes, ph);
+                    assert!(kind == 1 || kind == 0x6474e551, "unexpected phdr type {kind}");
+                }
+                let entry = u64_at(&bytes,24);
+                assert!(entry >= 0x400000 + 176 && entry < 0x400000 + bytes.len() as u64);
+            }
         }
     }
 }
