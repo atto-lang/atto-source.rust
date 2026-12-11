@@ -542,3 +542,91 @@ mod bounded_path_oracle_tests {
         assert_eq!(stats, (683, 16_377, 101));
     }
 }
+
+
+#[cfg(test)]
+mod bounded_phi_edge_oracle_tests {
+    use super::*;
+
+    fn enumerate_paths(adj: &[Vec<usize>], node: usize, mask: u64, paths: &mut [Vec<u64>]) {
+        let mask = mask | (1u64 << node);
+        paths[node].push(mask);
+        for &next in &adj[node] {
+            enumerate_paths(adj, next, mask, paths);
+        }
+    }
+
+    fn check_graph(adj: &[Vec<usize>], stats: &mut (usize, usize, usize, usize)) {
+        let n = adj.len();
+        let mut paths = vec![Vec::new(); n];
+        enumerate_paths(adj, 0, 0, &mut paths);
+        let reachable = paths.iter().all(|p| !p.is_empty());
+        stats.0 += 1;
+        for join in 0..n {
+            let preds: Vec<_> = (0..join).filter(|&i| adj[i].contains(&join)).collect();
+            if preds.len() != 2 { continue; }
+            stats.1 += 1;
+            for (a, b) in [(preds[0], preds[1]), (preds[1], preds[0])] {
+                for x in 0..n {
+                    for y in 0..n {
+                        let expected = reachable
+                            && paths[a].iter().all(|m| m & (1u64 << x) != 0)
+                            && paths[b].iter().all(|m| m & (1u64 << y) != 0);
+                        let blocks: Vec<Block> = adj.iter().enumerate().map(|(i, edges)| {
+                            let mut defs = Vec::new();
+                            if i == join {
+                                defs.push(Def {
+                                    id: 2 * n,
+                                    value: Value::Phi {
+                                        ty: Ty::I64,
+                                        edges: [(a, 2 * x), (b, 2 * y)],
+                                    },
+                                });
+                            }
+                            defs.push(Def { id: 2 * i, value: Value::Int });
+                            defs.push(Def { id: 2 * i + 1, value: Value::Bool });
+                            let term = match edges.as_slice() {
+                                [] => Term::Return(2 * i),
+                                [target] => Term::Jump(*target),
+                                [yes, no] => Term::Branch { condition: 2 * i + 1, yes: *yes, no: *no },
+                                _ => unreachable!(),
+                            };
+                            Block { defs, term }
+                        }).collect();
+                        assert_eq!(verify(&blocks).is_ok(), expected,
+                            "graph={adj:?}, join={join}, edges={:?}", [(a,x),(b,y)]);
+                        stats.2 += 1;
+                        stats.3 += usize::from(expected);
+                    }
+                }
+            }
+        }
+    }
+
+    fn enumerate(n: usize, adj: &mut Vec<Vec<usize>>, stats: &mut (usize, usize, usize, usize)) {
+        let i = adj.len();
+        if i == n { check_graph(adj, stats); return; }
+        adj.push(vec![]);
+        enumerate(n, adj, stats);
+        adj.pop();
+        for a in i + 1..n {
+            adj.push(vec![a]);
+            enumerate(n, adj, stats);
+            adj.pop();
+            for b in a + 1..n {
+                adj.push(vec![a, b]);
+                enumerate(n, adj, stats);
+                adj.pop();
+            }
+        }
+    }
+
+    #[test]
+    fn all_two_predecessor_joins_through_five_blocks_match_path_oracle() {
+        let mut stats = (0, 0, 0, 0);
+        for n in 1..=5 {
+            enumerate(n, &mut Vec::new(), &mut stats);
+        }
+        assert_eq!(stats, (683, 554, 27_060, 682));
+    }
+}
