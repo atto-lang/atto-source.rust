@@ -630,3 +630,174 @@ mod bounded_phi_edge_oracle_tests {
         assert_eq!(stats, (683, 554, 27_060, 682));
     }
 }
+
+
+#[cfg(test)]
+mod phi_copy_byte_tests {
+    use super::*;
+
+    // Independently decode the restricted RBP-relative load/store form.
+    // Reject every other encoding and any displacement outside the slot frame.
+    fn decode(bytes: &[u8], slots: &mut [i64]) {
+        assert_eq!(bytes.len() % 14, 0);
+        for pair in bytes.chunks_exact(14) {
+            assert_eq!(&pair[..3], &[0x48, 0x8b, 0x85]);
+            assert_eq!(&pair[7..10], &[0x48, 0x89, 0x85]);
+            let index = |raw: &[u8]| {
+                let displacement = i32::from_le_bytes(raw.try_into().unwrap());
+                assert!(displacement >= 0 && displacement % 8 == 0);
+                let id = (displacement / 8) as usize;
+                assert!(id < MAX_TOKENS);
+                id
+            };
+            let src = index(&pair[3..7]);
+            let dst = index(&pair[10..14]);
+            let value = slots[src];
+            slots[dst] = value;
+        }
+    }
+
+    fn check(inputs: &[usize], cases: &mut usize, copies: &mut usize) {
+        let prefix = inputs.len() / 2;
+        let block = |defs, term| Block { defs, term };
+        let mut join = Vec::new();
+        for j in 0..prefix {
+            join.push(Def { id: 8 + j, value: Value::Phi {
+                ty: Ty::I64, edges: [(1, inputs[2*j]), (2, inputs[2*j+1])],
+            }});
+        }
+        let graph = vec![
+            block(vec![
+                Def { id: 0, value: Value::Literal(-39) },
+                Def { id: 1, value: Value::Literal(-22) },
+                Def { id: 2, value: Value::Literal(-5) },
+                Def { id: 3, value: Value::Boolean(true) },
+            ], Term::Branch { condition: 3, yes: 1, no: 2 }),
+            block(vec![], Term::Jump(3)),
+            block(vec![], Term::Jump(3)),
+            block(join, Term::Return(8)),
+        ];
+        assert!(verify(&graph).is_ok());
+        for edge in 0..2 {
+            let initial: Vec<i64> = (0..MAX_TOKENS).map(|i| i as i64 * 17 - 39).collect();
+            let mut expected = initial.clone();
+            for j in 0..prefix {
+                expected[8+j] = initial[inputs[2*j+edge]];
+            }
+            let mut bytes = Vec::new();
+            edge_copies(&graph, edge+1, 3, &mut bytes).unwrap();
+            assert_eq!(bytes.len(), 14*prefix);
+            let mut actual = initial;
+            decode(&bytes, &mut actual);
+            assert_eq!(actual, expected, "inputs={inputs:?}, edge={edge}");
+            *cases += 1;
+            *copies += prefix;
+        }
+    }
+
+    fn enumerate(prefix: usize, inputs: &mut Vec<usize>, cases: &mut usize, copies: &mut usize) {
+        if inputs.len() == prefix*2 {
+            check(inputs, cases, copies);
+            return;
+        }
+        for source in 0..3 {
+            inputs.push(source);
+            enumerate(prefix, inputs, cases, copies);
+            inputs.pop();
+        }
+    }
+
+    #[test]
+    fn emitted_phi_copy_prefix_matches_independent_snapshot() {
+        let (mut cases, mut copies) = (0, 0);
+        for prefix in 1..=4 {
+            enumerate(prefix, &mut Vec::new(), &mut cases, &mut copies);
+        }
+        assert_eq!((cases, copies), (14_760, 57_204));
+    }
+
+    // Reach both resource limits simultaneously. The selected inputs on
+    // the last two predecessors can include their private high-ID values.
+    fn boundary_graph(edges: [[(usize,usize);2];2]) -> Vec<Block> {
+        assert_eq!(MAX_BLOCKS, 64);
+        assert_eq!(MAX_TOKENS, 256);
+        let mut graph: Vec<Block> = (0..64).map(|i| Block {
+            defs: vec![],
+            term: if i == 63 { Term::Return(255) } else { Term::Jump(i+1) },
+        }).collect();
+        graph[0].defs = (0..252).map(|id| Def {
+            id, value: if id == 251 { Value::Boolean(true) }
+                else { Value::Literal(id as i64) },
+        }).collect();
+        graph[60].term = Term::Branch { condition: 251, yes: 61, no: 62 };
+        graph[61].defs.push(Def { id: 252, value: Value::Literal(-11) });
+        graph[61].term = Term::Jump(63);
+        graph[62].defs.push(Def { id: 253, value: Value::Literal(11) });
+        graph[62].term = Term::Jump(63);
+        for (i, edge) in edges.into_iter().enumerate() {
+            graph[63].defs.push(Def { id: 254+i, value: Value::Phi {
+                ty: Ty::I64, edges: edge,
+            }});
+        }
+        graph
+    }
+
+    #[test]
+    fn boundary_phi_admission_and_limits() {
+        let base = [[(61,252),(62,253)],[(61,0),(62,250)]];
+        assert!(verify(&boundary_graph(base)).is_ok());
+        let mut cases = 0;
+        let mut accepted = 0;
+        for (edge, own) in [(0,252),(1,253)] {
+            for id in 0..256 {
+                let mut inputs = base;
+                inputs[0][edge].1 = id;
+                // Slot 251 is Boolean, 254/255 are join definitions.
+                let expected = id < 251 || id == own;
+                assert_eq!(verify(&boundary_graph(inputs)).is_ok(), expected,
+                    "edge={edge}, id={id}");
+                cases += 1;
+                accepted += usize::from(expected);
+            }
+        }
+        assert_eq!((cases, accepted), (512,504));
+        let mut graph = boundary_graph(base);
+        graph[63].defs[1].id = 256;
+        assert_eq!(verify(&graph), Err(Error::Limit));
+        let mut graph = boundary_graph(base);
+        graph[63].defs[1].id = 254;
+        assert_eq!(verify(&graph), Err(Error::Syntax));
+        let mut graph = boundary_graph(base);
+        graph[60].term = Term::Branch { condition: 251, yes: 61, no: 64 };
+        assert_eq!(verify(&graph), Err(Error::Syntax));
+        let mut graph = boundary_graph(base);
+        graph.push(Block { defs: vec![], term: Term::Return(0) });
+        assert_eq!(verify(&graph), Err(Error::Limit));
+    }
+
+    #[test]
+    fn boundary_phi_copy_bytes_preserve_entire_frame() {
+        let mut cases = 0;
+        for a in [0,250,252] { for b in [0,250,253] {
+            for c in [0,250,252] { for d in [0,250,253] {
+                let inputs = [[(61,a),(62,b)],[(61,c),(62,d)]];
+                let graph = boundary_graph(inputs);
+                assert!(verify(&graph).is_ok());
+                for edge in 0..2 {
+                    let initial: Vec<i64> = (0..256).map(|i| i*17-39).collect();
+                    let mut expected = initial.clone();
+                    expected[254] = initial[inputs[0][edge].1];
+                    expected[255] = initial[inputs[1][edge].1];
+                    let mut bytes = vec![];
+                    edge_copies(&graph, 61+edge, 63, &mut bytes).unwrap();
+                    assert_eq!(bytes.len(), 28);
+                    let mut actual = initial;
+                    decode(&bytes, &mut actual);
+                    assert_eq!(actual, expected);
+                    cases += 1;
+                }
+            }}
+        }}
+        assert_eq!(cases, 162);
+    }
+}
