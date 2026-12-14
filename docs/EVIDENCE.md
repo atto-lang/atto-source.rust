@@ -135,3 +135,14 @@ Three abstract single-space scheduler models were added and executed locally wit
 - `verification/starvation-freedom.smt2` — FIFO service each pending turn, bounded four-turn host-only runs, head-of-line progress and no-skip; two mutation controls (skipped service, unbounded host run). Transcript: four UNSAT, two SAT. Git blob `409f3e89196d0ff9ff3e943d2c3f4fe831a61213`; SHA-256 `dde43ae4778bc6445813f15ec12c054596103d4f2bbc406e333a5cc0ebaa16cc`.
 
 `scheduler-model.yml` now gates all three with exact transcripts next to the generation-fenced lease models. The models assume serialized atomic transitions and one mutable space with two carriers; they do not prove the atomic implementation, memory model, wakeup path, cancellation cleanup, generation wrap, wall-clock latency, actor execution or cross-backend parity. See [AOT_AND_CONCURRENCY_SAFETY.md](AOT_AND_CONCURRENCY_SAFETY.md).
+
+## Host runtime foundation: generation-fenced leases and bounded-turn scheduler
+
+`src/runtime.rs` now implements the transitions described by the race, deadlock and starvation models as dependency-free host code (no unsafe, no external crates):
+
+- `LeaseTable` packs owner and generation into one `AtomicU64`. Admission is a compare-and-swap that returns `Busy` instead of blocking, so callers cannot hold one lease while waiting for another. Release advances the generation and clears the owner in the same CAS; wrong owner and stale generation are rejected. At generation `u32::MAX`, admission fails closed and never wraps.
+- `TurnScheduler` provides FIFO guest admission and admits at most four consecutive host-only turns while guest work is pending, then forces a guest turn. With no pending guest, host work may run.
+
+Locally executed host tests with Rust 1.85.1: 39 lib tests and 8 integration tests passed. The eight runtime tests exercise two real contending threads with exclusive critical sections (zero overlaps across 40,000 acquisition attempts), stale and forged release rejection, fail-closed exhaustion, FIFO order, the host-streak bound, a continuous host flood that still services the queued guest within the bound, and an overridden host bound. Git blob `3fb5b20825086a47849c5830f974f822aa8bf7d7`; SHA-256 `80b6c1608a2cdd894b8928556e13bc93723db24be65654c5554a61d898419f84`.
+
+Not implemented or proven: actors, mailboxes, wakeup lists, blocking waits, cancellation cleanup, guest-side scheduling, Loom/model checking of the atomics, and cross-backend parity. The thread tests exercise the atomic discipline, not a complete executor or memory-model refinement. The new [CI evidence policy](CI_EVIDENCE_POLICY.md) records exact-tree mirror execution, zero-step classification and claim boundaries.
