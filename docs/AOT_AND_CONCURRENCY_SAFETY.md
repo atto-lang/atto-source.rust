@@ -54,21 +54,45 @@ the host-write ban, with two mutation controls.
 
 ### Starvation freedom
 
-Admission is FIFO: while work is pending, each turn services one request, so a
-request at position `p` is served within `p+1` turns. Host-only work is bounded
-to four consecutive turns between guest turns, preventing guest starvation by
-I/O or callback floods. `verification/starvation-freedom.smt2` checks bounded
-service, bounded host runs, head-of-line progress and the no-skip invariant,
-with two mutation controls.
+Admission is FIFO: each guest-service turn services one request, so a request
+at position `p` is served within `p+1` guest-service turns. Host-only work is
+bounded to four consecutive turns between guest turns, preventing guest
+starvation by I/O or callback floods; the wall-turn bound is therefore
+`5(p+1)`. `verification/starvation-freedom.smt2` checks bounded service,
+bounded host runs, head-of-line progress and the no-skip invariant, with two
+mutation controls.
+
+## Host runtime foundation (implemented)
+
+`src/runtime.rs` implements the transitions above as dependency-free host
+code:
+
+- `LeaseTable` packs owner and generation into one `AtomicU64` and admits with
+  a compare-and-swap. `try_acquire` never blocks, which removes hold-and-wait
+  structurally. `release` advances the generation and clears the owner in the
+  same CAS, so a stale or foreign lease is rejected. At generation `u32::MAX`
+  new admission fails closed and never wraps.
+- `TurnScheduler` is a FIFO guest queue plus a host-job counter. While guest
+  work is pending it admits at most four consecutive host-only turns, then
+  forces a guest turn; with no guest work, host jobs may run.
+- Unit and thread tests cover exclusive ownership under two real contending
+  threads, stale/forged release rejection, generation exhaustion, FIFO order,
+  the host-streak bound, a continuous host flood that cannot starve a queued
+  guest, and an overridden host bound.
+
+This is still a foundation: there are no actors, mailboxes, wakeup lists,
+cancellation, blocking waits or guest-side scheduling, and no Loom model yet.
+The tests exercise the atomic discipline and the deterministic policy, not a
+complete executor or a memory-model proof.
 
 ## Evidence and limits
 
 | Requirement | Evidence | Scope |
 | --- | --- | --- |
 | AOT, no loader/VM | ELF structural unit test; `native.yml` `readelf`/`ldd` checks; executed native guests | Admitted stage-0 scalar programs |
-| No deadlock | `deadlock-freedom.smt2`, `scheduler-model.yml` | Abstract two-carrier single-space transition model |
-| No data race | `race-freedom.smt2`, `scheduler-model.yml` | Abstract exclusive-lease access model |
-| No starvation | `starvation-freedom.smt2`, `scheduler-model.yml` | Abstract bounded FIFO and host-run model |
+| No deadlock | `deadlock-freedom.smt2`, `scheduler-model.yml`; `runtime::tests` | Abstract two-carrier model plus non-blocking lease implementation |
+| No data race | `race-freedom.smt2`, `scheduler-model.yml`; `runtime::tests` | Abstract exclusive-lease model plus CAS implementation with thread test |
+| No starvation | `starvation-freedom.smt2`, `scheduler-model.yml`; `runtime::tests` | Abstract bounded FIFO model plus bounded-turn scheduler tests |
 
 These are abstract, serialized models. They do not prove a real atomic
 implementation, memory model, wakeup path, cancellation cleanup, generation

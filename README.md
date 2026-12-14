@@ -21,6 +21,6 @@ target/release/attoc-rust compile tests/fixtures/scalar.atto -o guest
 
 The guest writes one little-endian signed-i64 value to stdout; overflow exits with provisional status 70 and division by zero with provisional status 71. Unsupported constructs fail before artifact emission. This is a trusted fixture ABI, not a canonical runtime or sandbox.
 
-See [roadmap](docs/roadmap.md) and [evidence ledger](docs/EVIDENCE.md). The compiler-native indexing protocol is [atto-index-facts-v1](https://github.com/atto-lang/atto-index.rs/blob/main/docs/FACTS_V1.md); producer integration is planned, not implemented.
+See [roadmap](docs/roadmap.md), [AOT and concurrency contract](docs/AOT_AND_CONCURRENCY_SAFETY.md), [CI evidence policy](docs/CI_EVIDENCE_POLICY.md) and [evidence ledger](docs/EVIDENCE.md). The compiler-native indexing protocol is [atto-index-facts-v1](https://github.com/atto-lang/atto-index.rs/blob/main/docs/FACTS_V1.md); producer integration is planned, not implemented.
 
 The checked arithmetic draft additionally implements `Integer.rem(a,b)` (dividend-signed) and `Integer.mod(a,b)` (Euclidean); native CI is not yet executed for this candidate. Division and named remainder/modulus reject zero distinctly. See the numeric semantics target in atto-spec. No arbitrary calls or typed recoverable-error runtime are admitted.
