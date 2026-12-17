@@ -68,7 +68,19 @@ A practical initial configuration is one reactor thread, a small codec/compute p
 | Blocking I/O pool            | 2–4                    |
 | Cleanup and control services | Consolidated initially |
 
-This is an illustrative starting configuration, not a fixed requirement. Benchmarking should determine the optimal allocation.
+**Count active executors separately from OS threads.** The granddad context can run on worker A for one turn and worker B for the next. Worker A must release the context before B takes over. Meanwhile, a different actor can run on worker C. An idle context occupies no active executor.
+
+For example, with two workers in each pool, the pools and reactor together use five auxiliary threads when fully started. The codec and compute jobs share those two CPU workers. Actor scheduler threads and any dedicated hungry actor threads are counted separately. In single-OS-thread mode, the scheduler must interleave bounded work with I/O polling and guest turns on the same thread.
+
+#### How to size the pools
+
+Replay the same workload with two, three and four workers in one pool at a time. Keep the CPU budget, actor scheduler count, queue limits and other pool size fixed. Compare small messages, large payloads and slow blocking calls under the same offered load.
+
+- **Codec and compute work.** Measure queue wait, CPU use and p99 time from socket readiness to handler start. For small messages, compare inline decoding with a queued handoff.
+- **Blocking I/O.** Measure how long ready requests wait behind slow calls. Track timeouts and downstream saturation before increasing concurrency.
+- **Guest responsiveness.** Track p99 delay from a runnable guest to its next turn, timer lateness, throughput, rejected requests and peak buffer memory. Prefer the smallest pool that meets the workload’s latency and throughput targets within the memory budget.
+
+The [Rust host scheduler](src/runtime.rs) currently allows up to four consecutive host turns by default while a guest is waiting. **Four turns can still take arbitrarily long** if a turn blocks. The [concurrency contract](docs/AOT_AND_CONCURRENCY_SAFETY.md#host-runtime-foundation-implemented) describes the host checks. The worker counts above are design recommendations pending [guest runtime qualification](docs/roadmap.md#stage-3--ownership-and-runtime).
 
 #### Example: receiving and sending network data
 
