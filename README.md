@@ -14,8 +14,12 @@ Atto Rust aims to deliver the simplicity and low synchronization overhead of sin
 
 ### Execution model
 
-- The main guest context executes user code on one thread, with exclusive ownership of its mutable state.
-- Each actor has a single active executor and isolated mutable state. Ordinary actors may share scheduler threads; selected hungry actors may use dedicated OS threads.
+**Per-context exclusivity, not global exclusivity, is the fundamental execution invariant.** Guest code may execute in parallel across multiple OS threads, but at most one thread may execute guest code within any given execution context at any instant.
+
+- The root (granddad) guest context and each actor are separate execution contexts with exclusive ownership of their mutable state.
+- Different contexts may execute simultaneously on different CPU cores without sharing mutable heaps or requiring guest-level mutexes for local state.
+- A context may migrate between scheduler threads at safe execution-turn boundaries, provided the previous executor has relinquished ownership, the handoff establishes a happens-before relationship, and thread-affine resources are respected. No overlapping execution is permitted.
+- Ordinary actors may share scheduler threads; selected hungry actors may use dedicated OS threads. Exclusive execution does not imply permanent thread affinity.
 - Guest callbacks, continuations, actor state transitions and effectful destruction execute on their owning context.
 - Runtime workers return results through bounded completion queues rather than executing arbitrary guest code or mutating live guest heaps.
 - Ownership transfer and immutable sharing are preferred to shared mutable memory. Local allocations and exclusively owned values should avoid unnecessary atomic reference counting and mutexes.
@@ -39,7 +43,7 @@ These are logical services, not a requirement for one OS thread per service. Use
 
 ### Correctness and performance requirements
 
-- Prove exclusive actor execution and exclusive mutable ownership across handoffs.
+- Prove exclusive execution for every guest context (including the root/granddad and actors), exclusive mutable ownership, and safe scheduler migration across handoffs.
 - Reject access to moved values and invalid cross-thread borrows; never reclaim live guest memory.
 - Verify bounded backpressure, wakeups, cancellation, stale completion rejection, shutdown and exactly-once resource destruction.
 - Preserve canonical atto-spec syntax, effects, actor semantics and cross-backend conformance. Single-threaded execution alone does not guarantee deterministic external event ordering or freedom from logical races and deadlocks.
