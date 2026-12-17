@@ -57,6 +57,19 @@ The runtime should use a small number of auxiliary threads to remove work from t
 
 A practical initial configuration is one reactor thread, a small codec/compute pool and a bounded blocking-I/O pool, with cleanup and control work consolidated where safe. Pools are lazy and configurable; no fixed thread count is a language requirement. A fully single-OS-thread mode must remain available.
 
+#### Recommended initial thread configuration
+
+| Service                      | Threads                |
+| ---------------------------- | ---------------------- |
+| Granddad guest executor      | 1 active executor      |
+| Actor schedulers             | Configurable           |
+| NIO reactor                  | 1                      |
+| Shared codec/compute pool    | 2–4                    |
+| Blocking I/O pool            | 2–4                    |
+| Cleanup and control services | Consolidated initially |
+
+This is an illustrative starting configuration, not a fixed requirement. Benchmarking should determine the optimal allocation.
+
 #### Example: receiving and sending network data
 
 1. The reactor receives bytes into a runtime-owned buffer.
