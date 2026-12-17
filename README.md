@@ -41,6 +41,42 @@ Atto Rust aims to deliver the simplicity and low synchronization overhead of sin
 
 These are logical services, not a requirement for one OS thread per service. Use bounded, lazily initialized pools and keep the reactor responsive; expensive codecs must not monopolize it. Offload only operations whose ownership, effects, thread affinity and cancellation contracts permit delegation.
 
+### A few extra threads, without shared guest mutation
+
+The runtime should use a small number of auxiliary threads to remove work from the root (granddad) and actor execution contexts. Start with a dedicated NIO reactor and bounded worker pools; add dedicated services only when measurements justify them. These threads are not additional executors of an already-running guest context.
+
+| Auxiliary thread or pool | Work removed from guest execution | Isolation boundary |
+| --- | --- | --- |
+| NIO reactor | Socket readiness, accept/connect, reads/writes, timer expiration, cancellation notifications | Owns I/O handles and transport buffers; posts completion events |
+| Codec workers | Serialize outgoing values; deserialize and validate incoming bytes; compression, encryption and protocol parsing | Consume moved buffers or immutable snapshots; construct independently owned results |
+| Blocking I/O pool | Filesystem operations, DNS, blocking database drivers and safe native calls | Owns request data and handles; returns results without accessing guest stacks |
+| Compute pool | Explicitly delegated expensive calculations, hashing, SIMD and accelerator work | Operates on transferred or immutable inputs; returns owned results |
+| Cleanup and memory service | Close detached resources, provision pages, recycle buffers, reclaim retired arenas | Reclaims only resources whose ownership has been relinquished |
+| Control and observability service | Mailbox routing, lifecycle bookkeeping, metrics, logging and tracing | Owns runtime metadata; sends events to supervisors rather than invoking their guest handlers |
+| Optional persistence/loader workers | WAL writes, snapshots, durable storage and hot-upgrade preparation | Consume owned records or immutable snapshots; activation occurs at safe guest boundaries |
+
+A practical initial configuration is one reactor thread, a small codec/compute pool and a bounded blocking-I/O pool, with cleanup and control work consolidated where safe. Pools are lazy and configurable; no fixed thread count is a language requirement. A fully single-OS-thread mode must remain available.
+
+#### Example: receiving and sending network data
+
+1. The reactor receives bytes into a runtime-owned buffer.
+2. A codec worker takes ownership of that buffer and parses, validates and deserializes it into a transferable result. It does not allocate into or mutate the live actor heap.
+3. The worker publishes the result through a bounded mailbox or completion queue. The owning guest context adopts or copies it at a safe boundary and runs its own handler or continuation.
+4. For outgoing data, the guest moves a transferable value or buffer, or creates an immutable snapshot. A codec worker serializes it, and the reactor writes the resulting bytes to the socket.
+5. Cancellation, errors and backpressure travel through the same explicit completion protocol. Stale completions must not access terminated or restarted contexts.
+
+Small bounded operations may use an inline fast path when cheaper than a queue handoff; expensive serialization and deserialization must not stall the reactor. User-defined codecs, callbacks and effectful destructors remain on their owning guest context unless an explicit, verified delegation contract permits otherwise.
+
+#### Non-interference contract
+
+- No auxiliary thread may read or mutate live guest mutable state, access guest stacks, or retain a borrowed guest reference beyond its valid lifetime.
+- Cross-thread inputs and outputs must be independently owned, explicitly transferred, or safely shared immutable data with a valid lifetime. Moving a value invalidates the sender's access until ownership is returned.
+- Runtime workers may publish completion records and update their own synchronized runtime metadata, but only the owning guest executor may apply results to guest state or resume guest continuations.
+- Queue publication and ownership transfer establish the required happens-before relationship. Use synchronization at boundaries, not around ordinary guest-local operations.
+- Bound queues, buffer sizes and worker concurrency; apply backpressure and fairness so auxiliary work cannot starve guest execution. Avoid needless thread creation, copying and context switches.
+
+The objective is to reduce guest-thread work and synchronization overhead, not to move arbitrary guest code onto background threads or introduce shared mutable guest heaps.
+
 ### Correctness and performance requirements
 
 - Prove exclusive execution for every guest context (including the root/granddad and actors), exclusive mutable ownership, and safe scheduler migration across handoffs.
