@@ -13,6 +13,8 @@
 //! actors, mailboxes, cancellation or a full executor. Tests exercise real
 //! threads and deterministic schedules; they do not establish guest parity.
 
+pub mod admission;
+
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 
