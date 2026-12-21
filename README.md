@@ -1,5 +1,13 @@
 # Atto Rust
 
+## Guest execution requirements
+
+[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+
+JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+
+Compile cold actor handlers, stackless resumes and cancellation cleanup before launch. The granddad guest context runs under OresVM. A scalar ELF run establishes only the tested subset.
+
 **Assured native engine — Build with guarantees.**
 
 Independent Rust-authored native compiler and actor runtime for AttoLang. Own native lowering and machine-code emission; LLVM and Cranelift are comparison backends, not mandatory code generators. Rapid and optimizing tiers share verified IR; sealed AOT never falls back to JIT or interpretation. `atto-source.rs` remains the portable Wasm compiler.
