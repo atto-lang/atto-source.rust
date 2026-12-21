@@ -237,4 +237,52 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn all_release_orders_conserve_capacity() {
+        // Six actions: each of three ports publishes once, each frame is
+        // cancelled once. Publishing after cancellation returns the bytes.
+        // Publishing before cancellation queues bytes until owner retirement.
+        fn replay(order: &mut [usize; 6], at: usize) {
+            if at < order.len() {
+                for i in at..order.len() {
+                    order.swap(at, i);
+                    replay(order, at + 1);
+                    order.swap(at, i);
+                }
+                return;
+            }
+            let sizes = [0usize, 1, 7];
+            let mut s = Space::new(Kind::Actor, NonZeroUsize::new(3).unwrap(), 8);
+            let mut ports: Vec<_> = sizes.iter().enumerate().map(|(i, &size)| {
+                let (key, tx) = s.run(1, |mut o| o.park(i, size).unwrap()).unwrap();
+                (key, Some(tx))
+            }).collect();
+            let mut cancelled = [false; 3];
+            for &action in order.iter() {
+                let i = action / 2;
+                if action % 2 == 0 {
+                    let result = ports[i].1.take().unwrap().publish(payload(sizes[i]));
+                    if cancelled[i] {
+                        assert_eq!(result, Err(Rejected::Cancelled(payload(sizes[i]))));
+                    } else {
+                        result.unwrap();
+                    }
+                } else {
+                    assert_eq!(s.run(2, |mut o| o.cancel(&ports[i].0)).unwrap(), Some(i));
+                    cancelled[i] = true;
+                }
+                let mut expected = Available { slots: 0, bytes: 0 };
+                for j in 0..3 {
+                    if cancelled[j] && ports[j].1.is_none() {
+                        expected.slots += 1;
+                        expected.bytes += sizes[j];
+                    }
+                }
+                assert_eq!(s.available(), expected, "order {order:?}, action {action}");
+            }
+            assert_eq!(s.run(1, |mut o| o.poll()).unwrap(), None);
+        }
+        replay(&mut [0,1,2,3,4,5], 0);
+    }
 }
