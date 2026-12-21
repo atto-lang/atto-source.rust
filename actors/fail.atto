@@ -1,0 +1,4 @@
+pub fnc main(): int {
+    val divisor = __DIVISOR__;
+    return 1 / divisor;
+}

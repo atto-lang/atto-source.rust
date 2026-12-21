@@ -10,7 +10,15 @@ generation-fenced completion wakes it, it resumes, the codec serializes the
 response, the reactor sends it, and arenas are reclaimed.
 
 Code: `src/http_actor.rs`, demo binary `src/bin/atto-http-demo.rs`,
-integration tests `tests/http_actor_milestone.rs`.
+integration tests `tests/http_actor_milestone.rs`. Guest handlers are real
+checked-in `.atto` sources: `actors/shared.atto`, `actors/isolated.atto`,
+`actors/fail.atto`. The compiler has no function parameters, so request
+values are injected as `val` bindings by substituting `__NAME__` placeholders
+with checked `i64` literals; a leftover placeholder fails closed. Every
+invocation passes through `crate::compile` (parse → HIR → SSA → verified MIR
+→ ELF emission) as an admission gate, then executes via
+`crate::parse`/`crate::evaluate`. `GuestPrograms::load` validates all three
+handlers at server startup before any actor is launched.
 
 ## Actor kinds — do not conflate them
 
@@ -28,8 +36,9 @@ integration tests `tests/http_actor_milestone.rs`.
 - Cancellation: `?cancel=1` sets a deadline shorter than the upstream delay;
   the completion finds the deadline passed, transitions through `Cancelling`
   to `Retired`, and returns 504 without resuming.
-- Failure/restart: `/fail` faults in guest evaluation (`1 / 0`); the actor
-  returns 500 and Granddad restarts it (generation bump, arena reclaimed).
+- Failure/restart: `/fail` runs `actors/fail.atto` with divisor 0, faulting
+  in guest evaluation (`DivisionByZero`); the actor returns 500 and Granddad
+  restarts it (generation bump, arena reclaimed).
 - Overload: the pooled shared actor's mailbox is bounded by count *and* bytes;
   flooding it returns 503 while other requests still succeed.
 - Reclamation: every actor owns an `Arena`; dropping it increments the
@@ -37,8 +46,10 @@ integration tests `tests/http_actor_milestone.rs`.
 
 ## Evidence boundary
 
-Host-runtime evidence only. Actor handlers evaluate guest expressions via
-this crate's existing `parse`/`evaluate` front end; no `.atto` actor source
-is compiled, and no TenantVM, native code generation, or cross-backend parity
-is claimed. Zero-step CI proves nothing; the evidence here is local
-`cargo test` execution.
+Host-runtime evidence with real guest sources. The `.atto` handlers are
+compiled (full front end + code generation) and evaluated on every request,
+and `tests/native.rs` differentially executes compiled guests natively on
+Linux x86-64. The actor path itself does not spawn a subprocess per request,
+and no TenantVM, async guest syntax, or cross-backend parity is claimed:
+suspension is a host continuation over a pure-scalar guest profile. Zero-step
+CI proves nothing; the evidence here is local `cargo test` execution.

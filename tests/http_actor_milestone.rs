@@ -3,7 +3,7 @@
 //! reactor, under single- and multi-threaded configurations, with
 //! cancellation, failure/restart, overload and untrusted fail-closed injected.
 
-use atto_rust::http_actor::{Config, HttpServer};
+use atto_rust::http_actor::{Config, GuestPrograms, HttpServer};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -23,6 +23,22 @@ fn get(port: u16, path: &str) -> (u16, String) {
         .unwrap_or(0);
     let body = raw.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
     (status, body)
+}
+
+#[test]
+fn http_responses_come_from_compiled_atto_guest_sources() {
+    // The same GuestPrograms the server loads at startup produce the
+    // values the HTTP tests assert over the wire.
+    let guests = GuestPrograms::load().unwrap();
+    assert_eq!(guests.shared.run(&[("N", 3), ("COUNTER", 1)]).unwrap(), 4);
+    assert_eq!(
+        guests.isolated.run(&[("N", 3), ("UPSTREAM", 103)]).unwrap(),
+        109
+    );
+    assert_eq!(
+        guests.fail.run(&[("DIVISOR", 0)]),
+        Err(atto_rust::Error::DivisionByZero)
+    );
 }
 
 #[test]
@@ -105,13 +121,21 @@ fn overload_returns_503_from_bounded_mailbox() {
     let server = HttpServer::start(cfg).unwrap();
     let port = server.port();
     // Flood the pooled shared actor: its mailbox holds at most one envelope.
-    let mut handles = Vec::new();
-    for _ in 0..12 {
-        handles.push(std::thread::spawn(move || get(port, "/shared?n=1")));
-    }
+    // Whether a given envelope finds the mailbox full is a race between the
+    // reactor's decode drain and the scheduler, so flood in rounds until a
+    // rejection is observed (bounded; each round is 32 concurrent clients).
     let mut statuses = Vec::new();
-    for h in handles {
-        statuses.push(h.join().unwrap().0);
+    for _ in 0..8 {
+        let mut handles = Vec::new();
+        for _ in 0..32 {
+            handles.push(std::thread::spawn(move || get(port, "/shared?n=1")));
+        }
+        for h in handles {
+            statuses.push(h.join().unwrap().0);
+        }
+        if statuses.contains(&503) {
+            break;
+        }
     }
     assert!(
         statuses.contains(&503),

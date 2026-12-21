@@ -22,9 +22,16 @@
 //!   TenantVM. This host-only demo has no verified TenantVM backend, so the
 //!   gate fails closed (403) rather than downgrading to an in-process actor.
 //!
-//! This is host-runtime evidence, not guest-parity evidence: actor handlers
-//! evaluate guest expressions through this crate's existing `parse`/`evaluate`
-//! front end, but no `.atto` actor source is compiled here.
+//! Guest handlers are real checked-in `.atto` sources (`actors/*.atto`).
+//! The compiler has no function parameters, so request values are injected
+//! as `val` bindings by substituting `__NAME__` placeholders with checked
+//! `i64` literals. Every invocation first passes through [`crate::compile`]
+//! (parse -> HIR -> SSA -> verified MIR -> ELF emission) as an admission
+//! gate, then executes through [`crate::parse`]/[`crate::evaluate`]. Native
+//! ELF execution of these handlers is proven separately by the differential
+//! tests in `tests/native.rs`; the actor path itself does not spawn a
+//! subprocess per request. No TenantVM or async guest syntax is claimed:
+//! suspension is a host continuation, the guest profile is pure scalar.
 
 use crate::runtime::LeaseTable;
 use std::collections::{HashMap, VecDeque};
@@ -120,9 +127,74 @@ pub fn encode_response(status: u16, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-fn guest_eval(expr: &str) -> Result<i64, crate::Error> {
-    let parsed = crate::parse(&format!("pub fnc main(): int {{ return {expr}; }}"))?;
-    crate::evaluate(&parsed)
+/// A checked-in `.atto` guest handler. The template contains `__NAME__`
+/// placeholders; the host injects request values as `val` bindings by
+/// substituting checked `i64` literals. A leftover placeholder fails closed.
+pub struct GuestProgram {
+    name: &'static str,
+    template: &'static str,
+}
+impl GuestProgram {
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+    pub fn instantiate(&self, inputs: &[(&str, i64)]) -> Result<String, crate::Error> {
+        let mut src = self.template.to_string();
+        for (key, value) in inputs {
+            src = src.replace(&format!("__{key}__"), &value.to_string());
+        }
+        if src.contains("__") {
+            return Err(crate::Error::Unsupported);
+        }
+        Ok(src)
+    }
+    /// Admission through the full compiler (`compile`: parse, HIR, SSA,
+    /// verified MIR, ELF emission), then reference execution.
+    pub fn run(&self, inputs: &[(&str, i64)]) -> Result<i64, crate::Error> {
+        let src = self.instantiate(inputs)?;
+        crate::compile(&src)?;
+        crate::evaluate(&crate::parse(&src)?)
+    }
+}
+
+/// The guest handlers Granddad launches, loaded and validated at startup.
+pub struct GuestPrograms {
+    pub shared: GuestProgram,
+    pub isolated: GuestProgram,
+    pub fail: GuestProgram,
+}
+impl GuestPrograms {
+    pub fn load() -> Result<Self, crate::Error> {
+        let programs = Self {
+            shared: GuestProgram {
+                name: "shared",
+                template: include_str!("../actors/shared.atto"),
+            },
+            isolated: GuestProgram {
+                name: "isolated",
+                template: include_str!("../actors/isolated.atto"),
+            },
+            fail: GuestProgram {
+                name: "fail",
+                template: include_str!("../actors/fail.atto"),
+            },
+        };
+        // Fail closed at startup: every handler must compile and evaluate
+        // with probe inputs before any actor is launched.
+        if programs.shared.run(&[("N", 0), ("COUNTER", 0)])? != 0 {
+            return Err(crate::Error::Unsupported);
+        }
+        if programs.isolated.run(&[("N", 0), ("UPSTREAM", 0)])? != 0 {
+            return Err(crate::Error::Unsupported);
+        }
+        if programs.fail.run(&[("DIVISOR", 1)])? != 1 {
+            return Err(crate::Error::Unsupported);
+        }
+        if programs.fail.run(&[("DIVISOR", 0)]).is_ok() {
+            return Err(crate::Error::Unsupported);
+        }
+        Ok(programs)
+    }
 }
 
 /// Explicit shared-memory region. Only `Shared` actors receive an `Arc` to one.
@@ -489,6 +561,7 @@ impl CodecPool {
 
 struct Shared {
     config: Config,
+    guests: GuestPrograms,
     actors: Mutex<HashMap<u64, Arc<Actor>>>,
     next_id: AtomicU64,
     shared_region: Arc<SharedRegion>,
@@ -588,7 +661,11 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                         .as_ref()
                         .map(|r| r.next())
                         .unwrap_or(0);
-                    let result = guest_eval(&format!("{n} + {counter}")).unwrap_or(-1);
+                    let result = shared
+                        .guests
+                        .shared
+                        .run(&[("N", n), ("COUNTER", counter as i64)])
+                        .unwrap_or(-1);
                     shared
                         .codec
                         .encode(conn_id, 200, format!("shared:{result}"));
@@ -619,7 +696,8 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 }
                 "/fail" => {
                     shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
-                    let _ = guest_eval("1 / 0"); // guest fault -> actor failure
+                    // Guest fault: fail.atto divides by the injected divisor 0.
+                    let _ = shared.guests.fail.run(&[("DIVISOR", 0)]);
                     shared.codec.encode(conn_id, 500, "actor failed".into());
                     shared.restart(actor);
                 }
@@ -670,7 +748,11 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 actor.retire();
             } else {
                 // Resume the stackless continuation: state is in `Phase`, not a stack.
-                let result = guest_eval(&format!("{n} * 2 + {value}")).unwrap_or(-1);
+                let result = shared
+                    .guests
+                    .isolated
+                    .run(&[("N", n), ("UPSTREAM", value)])
+                    .unwrap_or(-1);
                 shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
                 shared
                     .codec
@@ -786,6 +868,13 @@ pub struct HttpServer {
 
 impl HttpServer {
     pub fn start(config: Config) -> std::io::Result<Self> {
+        // Granddad validates the guest handlers before launching anything.
+        let guests = GuestPrograms::load().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("guest program rejected: {e:?}"),
+            )
+        })?;
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
         let (decode_tx, decode_rx) = mpsc::channel();
@@ -800,6 +889,7 @@ impl HttpServer {
         ));
         let shared = Arc::new(Shared {
             config,
+            guests,
             actors: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(0),
             shared_region: Arc::new(SharedRegion::new()),
@@ -934,6 +1024,32 @@ mod tests {
                 bytes: vec![0; 11]
             })
             .is_err());
+    }
+    #[test]
+    fn guest_programs_are_real_atto_sources_through_the_compiler() {
+        let guests = GuestPrograms::load().unwrap();
+        // Values match the HTTP expectations: shared n+counter, isolated n*2+upstream.
+        assert_eq!(guests.shared.run(&[("N", 3), ("COUNTER", 1)]).unwrap(), 4);
+        assert_eq!(
+            guests.isolated.run(&[("N", 3), ("UPSTREAM", 103)]).unwrap(),
+            109
+        );
+        assert_eq!(
+            guests.isolated.run(&[("N", 5), ("UPSTREAM", 105)]).unwrap(),
+            115
+        );
+        // The fail handler faults in guest evaluation, not in host code.
+        assert_eq!(
+            guests.fail.run(&[("DIVISOR", 0)]),
+            Err(crate::Error::DivisionByZero)
+        );
+        assert_eq!(guests.fail.run(&[("DIVISOR", 2)]).unwrap(), 0);
+    }
+    #[test]
+    fn guest_placeholder_leak_fails_closed() {
+        let guests = GuestPrograms::load().unwrap();
+        assert!(guests.shared.instantiate(&[("N", 1)]).is_err());
+        assert!(guests.isolated.run(&[("N", 1)]).is_err());
     }
     #[test]
     fn untrusted_gate_is_fail_closed_without_tenantvm() {
