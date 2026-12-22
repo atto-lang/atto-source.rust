@@ -1,10 +1,11 @@
 # Async guest syntax — design proposal (not implemented)
 
-Status: **proposal only**. No parser, HIR, SSA, codegen, or runtime support
-exists for `await` in this crate. The HTTP actor milestone suspends on a
-host-side `Phase::Suspended` continuation; the guest profile is pure scalar.
-This document specifies what guest-level suspension would require before any
-code is written. It builds on
+Status: **partially implemented**. Parser, HIR (`HirKind::Suspend`) and the
+reference evaluator (`evaluate_args_with_upstream`, host-supplied `upstream`)
+support `await upstream(n)`; SSA lowering and codegen explicitly reject it
+(`Unsupported`) until state-machine lowering lands. The HTTP actor milestone
+still suspends on a host-side `Phase::Suspended` continuation. This document
+specifies what remains. It builds on
 [`stackless-continuation-safety.md`](stackless-continuation-safety.md) and
 `atto-source.wasm/contracts/v1/NIO_ACTOR_EXECUTION_V1.md`.
 
@@ -50,16 +51,20 @@ pub fnc main(n: int): int {
 - Cancellation transitions the frame through a `Cancelling` state to
   `Retired` exactly once; a cancelled continuation never resumes.
 
-## 4. Lowering plan (future work, in order)
+## 4. Lowering plan (in order; steps 1 and the reference evaluator are done)
 
-1. **HIR**: represent `await` as a suspension node with the operation and
-   its argument; resolve operation names against a host-declared table.
-2. **SSA**: split the straight-line body at suspension points into resume
+1. **HIR** ✅: `await` is a suspension node (`HirKind::Suspend`) with the
+   operation and its argument; only `upstream` is admitted, and `await` in
+   a `const` initializer is rejected.
+2. **Reference evaluator** ✅: `evaluate_args_with_upstream` resolves
+   `await upstream(n)` through a host-supplied function; without one it
+   fails closed with `Unsupported`.
+3. **SSA**: split the straight-line body at suspension points into resume
    blocks; live values become frame slots (generalizing the existing
-   `ssa_to_slots` path).
-3. **Codegen**: emit a state-machine dispatch (iterative trampoline, not
+   `ssa_to_slots` path). `lower_ssa` currently rejects `Await`.
+4. **Codegen**: emit a state-machine dispatch (iterative trampoline, not
    recursive poll) that enters at the stored resume state.
-4. **Runtime**: replace the host `Phase::Suspended` bookkeeping with the
+5. **Runtime**: replace the host `Phase::Suspended` bookkeeping with the
    guest frame; the completion envelope already carries `op_id` and
    `generation`, so the wakeup path is unchanged in shape.
 

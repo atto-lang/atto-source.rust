@@ -24,6 +24,11 @@ pub enum Expr {
     Block(Vec<Expr>, Box<Expr>),
     Select(Predicate, Box<Expr>, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
+    /// `await upstream(arg)`: a host-supplied asynchronous operation. The
+    /// reference evaluator resolves it through a host function; codegen
+    /// rejects it until state-machine lowering lands (see
+    /// docs/async-guest-syntax.md).
+    Await(Box<Expr>),
 }
 #[derive(Debug)]
 pub enum Predicate {
@@ -113,6 +118,13 @@ impl<'a> Parser<'a> {
     fn atom(&mut self, depth: usize) -> Result<Expr, Error> {
         if depth > MAX_DEPTH {
             return Err(Error::Limit);
+        }
+        if self.take(Token::Word("await")) {
+            self.require(Token::Word("upstream"))?;
+            self.require(Token::Punct(b'('))?;
+            let arg = self.expr(depth + 1)?;
+            self.require(Token::Punct(b')'))?;
+            return Ok(Expr::Await(Box::new(arg)));
         }
         let head = if self.take(Token::Word("if")) {
             Some(false)
@@ -240,6 +252,7 @@ fn reserved(s: &str) -> bool {
             | "elif"
             | "while"
             | "end"
+            | "await"
     )
 }
 
@@ -260,6 +273,7 @@ enum HirKind {
     Runtime { binding: usize, slot: usize },
     Checked(Op, Box<HirExpr>, Box<HirExpr>),
     Select(HirPredicate, Box<HirExpr>, Box<HirExpr>),
+    Suspend(Box<HirExpr>),
 }
 #[derive(Debug)]
 enum HirPredicate {
@@ -329,6 +343,16 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
             }
             HirKind::Checked(*op, Box::new(a), Box::new(b))
         }
+        Expr::Await(arg) => {
+            if in_const {
+                return Err(Error::Unsupported);
+            }
+            let arg = resolve(arg, bindings, in_const)?;
+            if arg.ty != ScalarType::I64 {
+                return Err(Error::Unsupported);
+            }
+            HirKind::Suspend(Box::new(arg))
+        }
     };
     Ok(HirExpr {
         ty: ScalarType::I64,
@@ -376,6 +400,7 @@ fn erase_hir(e: &HirExpr, bindings: &[ConstBinding]) -> Result<Expr, Error> {
             Box::new(erase_hir(a, bindings)?),
             Box::new(erase_hir(b, bindings)?),
         ),
+        HirKind::Suspend(arg) => Expr::Await(Box::new(erase_hir(arg, bindings)?)),
     })
 }
 
@@ -518,33 +543,65 @@ pub fn parse_args(source: &str, args: &[i64]) -> Result<Expr, Error> {
 pub fn evaluate_args(source: &str, args: &[i64]) -> Result<i64, Error> {
     evaluate(&parse_args(source, args)?)
 }
+
+/// Evaluate a parameterized program, resolving `await upstream(n)` through
+/// the host-supplied `upstream` function.
+pub fn evaluate_args_with_upstream(
+    source: &str,
+    args: &[i64],
+    upstream: &dyn Fn(i64) -> Result<i64, Error>,
+) -> Result<i64, Error> {
+    evaluate_with_upstream(&parse_args(source, args)?, Some(upstream))
+}
 // Independent wide-integer evaluator: not a native execution substitute.
 pub fn evaluate(e: &Expr) -> Result<i64, Error> {
+    evaluate_with_upstream(e, None)
+}
+
+/// Evaluate with a host-supplied `upstream` operation for `await upstream(n)`.
+/// Without a host function, `await` fails closed with `Unsupported`.
+pub fn evaluate_with_upstream(
+    e: &Expr,
+    upstream: Option<&dyn Fn(i64) -> Result<i64, Error>>,
+) -> Result<i64, Error> {
     if let Expr::Block(initializers, result) = e {
         let mut locals = Vec::new();
         for init in initializers {
-            locals.push(evaluate_local(init, &locals)?);
+            locals.push(evaluate_local(init, &locals, upstream)?);
         }
-        return evaluate_local(result, &locals);
+        return evaluate_local(result, &locals, upstream);
     }
-    evaluate_local(e, &[])
+    evaluate_local(e, &[], upstream)
 }
-fn evaluate_local(e: &Expr, locals: &[i64]) -> Result<i64, Error> {
+fn evaluate_local(
+    e: &Expr,
+    locals: &[i64],
+    upstream: Option<&dyn Fn(i64) -> Result<i64, Error>>,
+) -> Result<i64, Error> {
     match e {
         Expr::Int(n) => Ok(*n),
         Expr::Name(_) => Err(Error::UnknownName),
         Expr::Local(slot) => locals.get(*slot).copied().ok_or(Error::UnknownName),
         Expr::Block(_, _) => Err(Error::Syntax),
+        Expr::Await(arg) => {
+            let arg = evaluate_local(arg, locals, upstream)?;
+            match upstream {
+                Some(f) => f(arg),
+                None => Err(Error::Unsupported),
+            }
+        }
         Expr::Select(c, yes, no) => {
             let flag = match c {
                 Predicate::Bool(v) => *v,
-                Predicate::Equal(a, b) => evaluate_local(a, locals)? == evaluate_local(b, locals)?,
+                Predicate::Equal(a, b) => {
+                    evaluate_local(a, locals, upstream)? == evaluate_local(b, locals, upstream)?
+                }
             };
-            evaluate_local(if flag { yes } else { no }, locals)
+            evaluate_local(if flag { yes } else { no }, locals, upstream)
         }
         Expr::Binary(op, a, b) => {
-            let a = i128::from(evaluate_local(a, locals)?);
-            let b = i128::from(evaluate_local(b, locals)?);
+            let a = i128::from(evaluate_local(a, locals, upstream)?);
+            let b = i128::from(evaluate_local(b, locals, upstream)?);
             let n = match op {
                 Op::Add => a + b,
                 Op::Sub => a - b,
@@ -605,6 +662,9 @@ fn lower_local_ssa(e: &Expr, out: &mut Vec<Ssa>, locals: &[usize]) -> Result<usi
         Expr::Local(slot) => return locals.get(*slot).copied().ok_or(Error::UnknownName),
         Expr::Block(_, _) => return Err(Error::Syntax),
         Expr::Select(..) => return Err(Error::Unsupported),
+        // State-machine lowering for suspension is not yet implemented;
+        // codegen fails closed rather than emitting a synchronous guest.
+        Expr::Await(_) => return Err(Error::Unsupported),
         Expr::Binary(op, a, b) => {
             let lhs = lower_local_ssa(a, out, locals)?;
             let rhs = lower_local_ssa(b, out, locals)?;
@@ -1200,6 +1260,59 @@ mod parameter_tests {
         assert!(matches!(
             parse("pub fnc main(n: int): int { val n = 1; return n; }"),
             Err(Error::DuplicateBinding)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod async_tests {
+    use super::*;
+    fn upstream(n: i64) -> Result<i64, Error> {
+        Ok(100 + n)
+    }
+    #[test]
+    fn await_resolves_through_host_upstream() {
+        let src = "pub fnc main(n: int): int { val u = await upstream(n); return n * 2 + u; }";
+        assert_eq!(
+            evaluate_args_with_upstream(src, &[3], &upstream).unwrap(),
+            109
+        );
+        assert_eq!(
+            evaluate_args_with_upstream(src, &[5], &upstream).unwrap(),
+            115
+        );
+        // await in the return expression, and with a computed argument.
+        assert_eq!(
+            evaluate_args_with_upstream(
+                "pub fnc main(n: int): int { return await upstream(n + 1); }",
+                &[2],
+                &upstream
+            )
+            .unwrap(),
+            103
+        );
+    }
+    #[test]
+    fn await_fails_closed_without_host_or_codegen() {
+        let src = "pub fnc main(n: int): int { return await upstream(n); }";
+        // No host function: the reference evaluator rejects suspension.
+        assert_eq!(evaluate_args(src, &[3]), Err(Error::Unsupported));
+        // Codegen has no state-machine lowering yet: fail closed.
+        assert_eq!(compile_args(src, &[3]), Err(Error::Unsupported));
+        assert_eq!(compile(src), Err(Error::Unsupported));
+        // Unknown operation and await in a const initializer are rejected.
+        assert!(matches!(
+            parse("pub fnc main(n: int): int { return await other(n); }"),
+            Err(Error::Syntax)
+        ));
+        assert!(matches!(
+            parse("pub fnc main(): int { const int x = await upstream(1); return x; }"),
+            Err(Error::Unsupported)
+        ));
+        // `await` is reserved: it cannot name a binding.
+        assert!(matches!(
+            parse("pub fnc main(): int { val await = 1; return await; }"),
+            Err(Error::Syntax)
         ));
     }
 }
