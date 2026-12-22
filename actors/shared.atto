@@ -1,5 +1,3 @@
-pub fnc main(): int {
-    val n = __N__;
-    val counter = __COUNTER__;
+pub fnc main(n: int, counter: int): int {
     return n + counter;
 }

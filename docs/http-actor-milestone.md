@@ -11,14 +11,13 @@ response, the reactor sends it, and arenas are reclaimed.
 
 Code: `src/http_actor.rs`, demo binary `src/bin/atto-http-demo.rs`,
 integration tests `tests/http_actor_milestone.rs`. Guest handlers are real
-checked-in `.atto` sources: `actors/shared.atto`, `actors/isolated.atto`,
-`actors/fail.atto`. The compiler has no function parameters, so request
-values are injected as `val` bindings by substituting `__NAME__` placeholders
-with checked `i64` literals; a leftover placeholder fails closed. Every
-invocation passes through `crate::compile` (parse → HIR → SSA → verified MIR
-→ ELF emission) as an admission gate, then executes via
-`crate::parse`/`crate::evaluate`. `GuestPrograms::load` validates all three
-handlers at server startup before any actor is launched.
+checked-in `.atto` sources with declared `int` parameters:
+`actors/shared.atto`, `actors/isolated.atto`, `actors/fail.atto`. Request
+values are bound by parameter name through `crate::compile_args` (parse →
+HIR → SSA → verified MIR → ELF emission) as an admission gate, then executed
+via `crate::evaluate_args`; a missing parameter fails closed.
+`GuestPrograms::load` validates all three handlers at server startup before
+any actor is launched.
 
 ## Actor kinds — do not conflate them
 

@@ -281,6 +281,7 @@ struct HirProgram {
     bindings: Vec<ConstBinding>,
     runtime: Vec<HirExpr>,
     result: HirExpr,
+    param_count: usize,
 }
 
 fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExpr, Error> {
@@ -383,19 +384,40 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         tokens: lex(source)?,
         at: 0,
     };
-    for t in [
-        Token::Word("pub"),
-        Token::Word("fnc"),
-        Token::Word("main"),
-        Token::Punct(b'('),
-        Token::Punct(b')'),
-        Token::Punct(b':'),
-        Token::Word("int"),
-        Token::Punct(b'{'),
-    ] {
+    for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
         p.require(t)?;
     }
+    p.require(Token::Punct(b'('))?;
     let mut bindings: Vec<ConstBinding> = Vec::new();
+    let mut param_count = 0usize;
+    if !p.take(Token::Punct(b')')) {
+        loop {
+            let name = match p.tokens.get(p.at) {
+                Some(Token::Word(s)) if !reserved(s) => (*s).to_owned(),
+                _ => return Err(Error::Syntax),
+            };
+            p.at += 1;
+            if bindings.iter().any(|b| b.name == name) {
+                return Err(Error::DuplicateBinding);
+            }
+            p.require(Token::Punct(b':'))?;
+            p.require(Token::Word("int"))?;
+            bindings.push(ConstBinding {
+                name,
+                ty: ScalarType::I64,
+                value: BindingValue::Runtime(param_count),
+            });
+            param_count += 1;
+            if p.take(Token::Punct(b',')) {
+                continue;
+            }
+            p.require(Token::Punct(b')'))?;
+            break;
+        }
+    }
+    for t in [Token::Punct(b':'), Token::Word("int"), Token::Punct(b'{')] {
+        p.require(t)?;
+    }
     let mut runtime = Vec::new();
     loop {
         let is_const = if p.take(Token::Word("const")) {
@@ -429,7 +451,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
                 other => other,
             })?)
         } else {
-            let slot = runtime.len();
+            let slot = param_count + runtime.len();
             runtime.push(typed);
             BindingValue::Runtime(slot)
         };
@@ -451,11 +473,16 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         bindings,
         runtime,
         result,
+        param_count,
     })
 }
 
 pub fn parse(source: &str) -> Result<Expr, Error> {
     let program = parse_hir(source)?;
+    if program.param_count > 0 {
+        // Unbound parameters fail closed; use parse_args to supply values.
+        return Err(Error::Unsupported);
+    }
     let result = erase_hir(&program.result, &program.bindings)?;
     if program.runtime.is_empty() {
         return Ok(result);
@@ -466,6 +493,30 @@ pub fn parse(source: &str) -> Result<Expr, Error> {
         .map(|e| erase_hir(e, &program.bindings))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Expr::Block(initializers, Box::new(result)))
+}
+
+/// Parse a program with parameters, binding each parameter to a supplied
+/// `i64` literal in declaration order. Fails closed on arity mismatch.
+pub fn parse_args(source: &str, args: &[i64]) -> Result<Expr, Error> {
+    let program = parse_hir(source)?;
+    if args.len() != program.param_count {
+        return Err(Error::Unsupported);
+    }
+    let mut initializers: Vec<Expr> = args.iter().map(|n| Expr::Int(*n)).collect();
+    for e in &program.runtime {
+        initializers.push(erase_hir(e, &program.bindings)?);
+    }
+    let result = erase_hir(&program.result, &program.bindings)?;
+    if initializers.is_empty() {
+        Ok(result)
+    } else {
+        Ok(Expr::Block(initializers, Box::new(result)))
+    }
+}
+
+/// Evaluate a parameterized program with parameters bound to `args`.
+pub fn evaluate_args(source: &str, args: &[i64]) -> Result<i64, Error> {
+    evaluate(&parse_args(source, args)?)
 }
 // Independent wide-integer evaluator: not a native execution substitute.
 pub fn evaluate(e: &Expr) -> Result<i64, Error> {
@@ -946,17 +997,25 @@ fn fold_if_agreed(
 // straight-line verifier continues to reject selections inside arithmetic or
 // runtime initializer blocks until general CFG lowering is available.
 fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
-    let e = parse(source)?;
+    compile_expr(&parse(source)?, folding)
+}
+
+/// Compile a parameterized program with parameters bound to `args`.
+pub fn compile_args(source: &str, args: &[i64]) -> Result<Vec<u8>, Error> {
+    compile_expr(&parse_args(source, args)?, false)
+}
+
+fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
     let mut code = Vec::new();
     let mut branches = Vec::new();
     let mut zero_branches = Vec::new();
-    if cfg::contains_selection(&e) {
-        cfg::emit_program(&e, &mut code, &mut branches, &mut zero_branches)?;
+    if cfg::contains_selection(e) {
+        cfg::emit_program(e, &mut code, &mut branches, &mut zero_branches)?;
     } else {
         let mut ssa = Vec::new();
-        let result = lower_ssa(&e, &mut ssa)?;
+        let result = lower_ssa(e, &mut ssa)?;
         cfg::validate_scalar(&ssa, result)?;
-        let runtime = matches!(&e, Expr::Block(_, _));
+        let runtime = matches!(e, Expr::Block(_, _));
         let mir = if runtime {
             ssa_to_slots(&ssa, result)?
         } else {
@@ -1099,6 +1158,49 @@ pub mod arithmetic_reference {
             assert_eq!(checked(Operation::Div, i64::MIN, -1), Err(Fault::Overflow));
             assert_eq!(checked(Operation::Div, 0, 0), Err(Fault::DivisionByZero));
         }
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+    #[test]
+    fn parameters_bind_in_declaration_order_and_shift_val_slots() {
+        let src = "pub fnc main(n: int, upstream: int): int { val doubled = n * 2; return doubled + upstream; }";
+        assert_eq!(evaluate_args(src, &[3, 103]).unwrap(), 109);
+        assert_eq!(evaluate_args(src, &[5, 105]).unwrap(), 115);
+        // compile_args admits the same program through the full codegen path.
+        assert_eq!(
+            compile_args(src, &[3, 103]).unwrap(),
+            compile_args(src, &[3, 103]).unwrap()
+        );
+        assert_eq!(
+            &compile_args(src, &[3, 103]).unwrap()[..7],
+            b"\x7fELF\x02\x01\x01"
+        );
+    }
+    #[test]
+    fn unbound_or_mismatched_parameters_fail_closed() {
+        let src = "pub fnc main(n: int, upstream: int): int { return n + upstream; }";
+        assert!(matches!(parse(src), Err(Error::Unsupported)));
+        assert!(matches!(parse_args(src, &[1]), Err(Error::Unsupported)));
+        assert!(matches!(
+            parse_args(src, &[1, 2, 3]),
+            Err(Error::Unsupported)
+        ));
+        // Division by a parameter faults at evaluation, not at compile time.
+        assert_eq!(
+            evaluate_args("pub fnc main(d: int): int { return 1 / d; }", &[0]),
+            Err(Error::DivisionByZero)
+        );
+        assert!(matches!(
+            parse("pub fnc main(n: int, n: int): int { return n; }"),
+            Err(Error::DuplicateBinding)
+        ));
+        assert!(matches!(
+            parse("pub fnc main(n: int): int { val n = 1; return n; }"),
+            Err(Error::DuplicateBinding)
+        ));
     }
 }
 

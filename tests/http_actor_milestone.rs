@@ -30,13 +30,13 @@ fn http_responses_come_from_compiled_atto_guest_sources() {
     // The same GuestPrograms the server loads at startup produce the
     // values the HTTP tests assert over the wire.
     let guests = GuestPrograms::load().unwrap();
-    assert_eq!(guests.shared.run(&[("N", 3), ("COUNTER", 1)]).unwrap(), 4);
+    assert_eq!(guests.shared.run(&[("n", 3), ("counter", 1)]).unwrap(), 4);
     assert_eq!(
-        guests.isolated.run(&[("N", 3), ("UPSTREAM", 103)]).unwrap(),
+        guests.isolated.run(&[("n", 3), ("upstream", 103)]).unwrap(),
         109
     );
     assert_eq!(
-        guests.fail.run(&[("DIVISOR", 0)]),
+        guests.fail.run(&[("divisor", 0)]),
         Err(atto_rust::Error::DivisionByZero)
     );
 }

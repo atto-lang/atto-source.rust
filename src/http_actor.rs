@@ -22,16 +22,15 @@
 //!   TenantVM. This host-only demo has no verified TenantVM backend, so the
 //!   gate fails closed (403) rather than downgrading to an in-process actor.
 //!
-//! Guest handlers are real checked-in `.atto` sources (`actors/*.atto`).
-//! The compiler has no function parameters, so request values are injected
-//! as `val` bindings by substituting `__NAME__` placeholders with checked
-//! `i64` literals. Every invocation first passes through [`crate::compile`]
-//! (parse -> HIR -> SSA -> verified MIR -> ELF emission) as an admission
-//! gate, then executes through [`crate::parse`]/[`crate::evaluate`]. Native
-//! ELF execution of these handlers is proven separately by the differential
-//! tests in `tests/native.rs`; the actor path itself does not spawn a
-//! subprocess per request. No TenantVM or async guest syntax is claimed:
-//! suspension is a host continuation, the guest profile is pure scalar.
+//! Guest handlers are real checked-in `.atto` sources (`actors/*.atto`)
+//! with declared `int` parameters. Request values are bound by parameter
+//! name through [`crate::compile_args`] (parse -> HIR -> SSA -> verified
+//! MIR -> ELF emission) as an admission gate, then executed through
+//! [`crate::evaluate_args`]. Native ELF execution of these handlers is
+//! proven separately by the differential tests in `tests/native.rs`; the
+//! actor path itself does not spawn a subprocess per request. No TenantVM
+//! or async guest syntax is claimed: suspension is a host continuation,
+//! the guest profile is pure scalar.
 
 use crate::runtime::LeaseTable;
 use std::collections::{HashMap, VecDeque};
@@ -127,33 +126,37 @@ pub fn encode_response(status: u16, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// A checked-in `.atto` guest handler. The template contains `__NAME__`
-/// placeholders; the host injects request values as `val` bindings by
-/// substituting checked `i64` literals. A leftover placeholder fails closed.
+/// A checked-in `.atto` guest handler with declared `int` parameters.
+/// Inputs are bound by parameter name, in declaration order; a missing or
+/// unknown parameter fails closed.
 pub struct GuestProgram {
     name: &'static str,
     template: &'static str,
+    params: &'static [&'static str],
 }
 impl GuestProgram {
     pub fn name(&self) -> &'static str {
         self.name
     }
-    pub fn instantiate(&self, inputs: &[(&str, i64)]) -> Result<String, crate::Error> {
-        let mut src = self.template.to_string();
-        for (key, value) in inputs {
-            src = src.replace(&format!("__{key}__"), &value.to_string());
+    fn args(&self, inputs: &[(&str, i64)]) -> Result<Vec<i64>, crate::Error> {
+        let mut args = Vec::with_capacity(self.params.len());
+        for param in self.params {
+            args.push(
+                inputs
+                    .iter()
+                    .find(|(key, _)| key == param)
+                    .map(|(_, value)| *value)
+                    .ok_or(crate::Error::Unsupported)?,
+            );
         }
-        if src.contains("__") {
-            return Err(crate::Error::Unsupported);
-        }
-        Ok(src)
+        Ok(args)
     }
-    /// Admission through the full compiler (`compile`: parse, HIR, SSA,
-    /// verified MIR, ELF emission), then reference execution.
+    /// Admission through the full compiler (`compile_args`: parse, HIR,
+    /// SSA, verified MIR, ELF emission), then reference execution.
     pub fn run(&self, inputs: &[(&str, i64)]) -> Result<i64, crate::Error> {
-        let src = self.instantiate(inputs)?;
-        crate::compile(&src)?;
-        crate::evaluate(&crate::parse(&src)?)
+        let args = self.args(inputs)?;
+        crate::compile_args(self.template, &args)?;
+        crate::evaluate_args(self.template, &args)
     }
 }
 
@@ -169,28 +172,31 @@ impl GuestPrograms {
             shared: GuestProgram {
                 name: "shared",
                 template: include_str!("../actors/shared.atto"),
+                params: &["n", "counter"],
             },
             isolated: GuestProgram {
                 name: "isolated",
                 template: include_str!("../actors/isolated.atto"),
+                params: &["n", "upstream"],
             },
             fail: GuestProgram {
                 name: "fail",
                 template: include_str!("../actors/fail.atto"),
+                params: &["divisor"],
             },
         };
         // Fail closed at startup: every handler must compile and evaluate
         // with probe inputs before any actor is launched.
-        if programs.shared.run(&[("N", 0), ("COUNTER", 0)])? != 0 {
+        if programs.shared.run(&[("n", 0), ("counter", 0)])? != 0 {
             return Err(crate::Error::Unsupported);
         }
-        if programs.isolated.run(&[("N", 0), ("UPSTREAM", 0)])? != 0 {
+        if programs.isolated.run(&[("n", 0), ("upstream", 0)])? != 0 {
             return Err(crate::Error::Unsupported);
         }
-        if programs.fail.run(&[("DIVISOR", 1)])? != 1 {
+        if programs.fail.run(&[("divisor", 1)])? != 1 {
             return Err(crate::Error::Unsupported);
         }
-        if programs.fail.run(&[("DIVISOR", 0)]).is_ok() {
+        if programs.fail.run(&[("divisor", 0)]).is_ok() {
             return Err(crate::Error::Unsupported);
         }
         Ok(programs)
@@ -664,7 +670,7 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                     let result = shared
                         .guests
                         .shared
-                        .run(&[("N", n), ("COUNTER", counter as i64)])
+                        .run(&[("n", n), ("counter", counter as i64)])
                         .unwrap_or(-1);
                     shared
                         .codec
@@ -697,7 +703,7 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 "/fail" => {
                     shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
                     // Guest fault: fail.atto divides by the injected divisor 0.
-                    let _ = shared.guests.fail.run(&[("DIVISOR", 0)]);
+                    let _ = shared.guests.fail.run(&[("divisor", 0)]);
                     shared.codec.encode(conn_id, 500, "actor failed".into());
                     shared.restart(actor);
                 }
@@ -751,7 +757,7 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 let result = shared
                     .guests
                     .isolated
-                    .run(&[("N", n), ("UPSTREAM", value)])
+                    .run(&[("n", n), ("upstream", value)])
                     .unwrap_or(-1);
                 shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
                 shared
@@ -1029,27 +1035,30 @@ mod tests {
     fn guest_programs_are_real_atto_sources_through_the_compiler() {
         let guests = GuestPrograms::load().unwrap();
         // Values match the HTTP expectations: shared n+counter, isolated n*2+upstream.
-        assert_eq!(guests.shared.run(&[("N", 3), ("COUNTER", 1)]).unwrap(), 4);
+        assert_eq!(guests.shared.run(&[("n", 3), ("counter", 1)]).unwrap(), 4);
+        // Inputs bind by parameter name, so order does not matter.
+        assert_eq!(guests.shared.run(&[("counter", 1), ("n", 3)]).unwrap(), 4);
         assert_eq!(
-            guests.isolated.run(&[("N", 3), ("UPSTREAM", 103)]).unwrap(),
+            guests.isolated.run(&[("n", 3), ("upstream", 103)]).unwrap(),
             109
         );
         assert_eq!(
-            guests.isolated.run(&[("N", 5), ("UPSTREAM", 105)]).unwrap(),
+            guests.isolated.run(&[("n", 5), ("upstream", 105)]).unwrap(),
             115
         );
         // The fail handler faults in guest evaluation, not in host code.
         assert_eq!(
-            guests.fail.run(&[("DIVISOR", 0)]),
+            guests.fail.run(&[("divisor", 0)]),
             Err(crate::Error::DivisionByZero)
         );
-        assert_eq!(guests.fail.run(&[("DIVISOR", 2)]).unwrap(), 0);
+        assert_eq!(guests.fail.run(&[("divisor", 2)]).unwrap(), 0);
     }
     #[test]
-    fn guest_placeholder_leak_fails_closed() {
+    fn guest_missing_parameter_fails_closed() {
         let guests = GuestPrograms::load().unwrap();
-        assert!(guests.shared.instantiate(&[("N", 1)]).is_err());
-        assert!(guests.isolated.run(&[("N", 1)]).is_err());
+        assert!(guests.shared.run(&[("n", 1)]).is_err());
+        assert!(guests.isolated.run(&[("n", 1)]).is_err());
+        assert!(guests.fail.run(&[]).is_err());
     }
     #[test]
     fn untrusted_gate_is_fail_closed_without_tenantvm() {
