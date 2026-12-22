@@ -25,9 +25,9 @@ pub enum Expr {
     Select(Predicate, Box<Expr>, Box<Expr>),
     Binary(Op, Box<Expr>, Box<Expr>),
     /// `await upstream(arg)`: a host-supplied asynchronous operation. The
-    /// reference evaluator resolves it through a host function; codegen
-    /// rejects it until state-machine lowering lands (see
-    /// docs/async-guest-syntax.md).
+    /// reference evaluator resolves it through a host function; SSA lowering
+    /// represents it as `Ssa::Suspend`, and MIR/codegen reject it until
+    /// state-machine emission lands (see docs/async-guest-syntax.md).
     Await(Box<Expr>),
 }
 #[derive(Debug)]
@@ -643,7 +643,18 @@ enum Inst {
 #[derive(Clone, Copy, Debug)]
 enum Ssa {
     Const(i64),
-    Binary { op: Op, lhs: usize, rhs: usize },
+    Binary {
+        op: Op,
+        lhs: usize,
+        rhs: usize,
+    },
+    /// Suspension point: `await upstream(arg)`. `arg` is the SSA id of the
+    /// already-lowered argument; the result is the operation's `int`
+    /// result, supplied on resume. MIR lowering rejects this until
+    /// state-machine emission exists.
+    Suspend {
+        arg: usize,
+    },
 }
 fn lower_ssa(e: &Expr, out: &mut Vec<Ssa>) -> Result<usize, Error> {
     if let Expr::Block(initializers, result) = e {
@@ -662,9 +673,10 @@ fn lower_local_ssa(e: &Expr, out: &mut Vec<Ssa>, locals: &[usize]) -> Result<usi
         Expr::Local(slot) => return locals.get(*slot).copied().ok_or(Error::UnknownName),
         Expr::Block(_, _) => return Err(Error::Syntax),
         Expr::Select(..) => return Err(Error::Unsupported),
-        // State-machine lowering for suspension is not yet implemented;
-        // codegen fails closed rather than emitting a synchronous guest.
-        Expr::Await(_) => return Err(Error::Unsupported),
+        Expr::Await(arg) => {
+            let arg = lower_local_ssa(arg, out, locals)?;
+            Ssa::Suspend { arg }
+        }
         Expr::Binary(op, a, b) => {
             let lhs = lower_local_ssa(a, out, locals)?;
             let rhs = lower_local_ssa(b, out, locals)?;
@@ -696,6 +708,8 @@ fn ssa_to_stack(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
                 }
                 code.push(Inst::Checked(op));
             }
+            // Suspension has no synchronous MIR form; fail closed.
+            Ssa::Suspend { .. } => return Err(Error::Unsupported),
         }
         stack.push(id);
     }
@@ -751,6 +765,132 @@ mod ssa_tests {
         }
     }
 }
+#[cfg(test)]
+mod suspension_tests {
+    use super::*;
+    fn lower(source: &str, args: &[i64]) -> (Vec<Ssa>, usize) {
+        let e = parse_args(source, args).unwrap();
+        let mut ssa = Vec::new();
+        let result = lower_ssa(&e, &mut ssa).unwrap();
+        (ssa, result)
+    }
+    #[test]
+    fn await_lowers_to_suspend_with_lowered_argument() {
+        let (ssa, result) = lower(
+            "pub fnc main(n: int): int { val u = await upstream(n); return n * 2 + u; }",
+            &[3],
+        );
+        assert_eq!(ssa.len(), 5);
+        assert!(matches!(ssa[0], Ssa::Const(3)));
+        assert!(matches!(ssa[1], Ssa::Suspend { arg: 0 }));
+        assert!(matches!(
+            ssa[4],
+            Ssa::Binary {
+                op: Op::Add,
+                lhs: 3,
+                rhs: 1
+            }
+        ));
+        assert_eq!(result, 4);
+        // A computed argument is lowered before the suspension point.
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { return await upstream(n + 1); }",
+            &[2],
+        );
+        assert!(matches!(ssa[2], Ssa::Binary { op: Op::Add, .. }));
+        assert!(matches!(ssa[3], Ssa::Suspend { arg: 2 }));
+    }
+    #[test]
+    fn suspension_frame_is_exactly_the_live_pre_suspension_defs() {
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val u = await upstream(n); return n * 2 + u; }",
+            &[3],
+        );
+        // Only `n` (id 0) is live across the suspension; the resume value
+        // and the post-resume constant are not frame entries.
+        assert_eq!(suspension_frame(&ssa, 1).unwrap(), vec![0]);
+        // A dead pre-suspension definition is excluded.
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val dead = n + 1; val u = await upstream(n); return u; }",
+            &[3],
+        );
+        assert_eq!(suspension_frame(&ssa, 3).unwrap(), Vec::<usize>::new());
+        // Transitive liveness: `doubled` and its operands are live.
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val doubled = n * 2; val u = await upstream(n); return doubled + u; }",
+            &[3],
+        );
+        assert_eq!(suspension_frame(&ssa, 3).unwrap(), vec![0, 1, 2]);
+    }
+    #[test]
+    fn suspension_frame_rejects_bad_ids_and_forward_refs() {
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val u = await upstream(n); return u; }",
+            &[3],
+        );
+        assert_eq!(suspension_frame(&ssa, 0), Err(Error::Syntax));
+        assert_eq!(suspension_frame(&ssa, 99), Err(Error::Syntax));
+        assert_eq!(
+            suspension_frame(&[Ssa::Suspend { arg: 1 }, Ssa::Const(1)], 0),
+            Err(Error::Syntax)
+        );
+        assert_eq!(
+            suspension_frame(
+                &[
+                    Ssa::Const(1),
+                    Ssa::Suspend { arg: 0 },
+                    Ssa::Binary {
+                        op: Op::Add,
+                        lhs: 2,
+                        rhs: 0
+                    }
+                ],
+                1
+            ),
+            Err(Error::Syntax)
+        );
+    }
+    #[test]
+    fn suspending_ssa_still_fails_closed_at_mir() {
+        let (ssa, result) = lower(
+            "pub fnc main(n: int): int { val u = await upstream(n); return u; }",
+            &[3],
+        );
+        assert!(matches!(
+            ssa_to_slots(&ssa, result),
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            ssa_to_stack(&ssa, result),
+            Err(Error::Unsupported)
+        ));
+        assert!(matches!(
+            cfg::validate_scalar(&ssa, result),
+            Err(Error::Unsupported)
+        ));
+        assert_eq!(checked_ssa_value(&ssa, result), Err(Error::Unsupported));
+    }
+    #[test]
+    fn multiple_awaits_have_independent_frames() {
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val a = await upstream(n); val b = await upstream(a); return a + b; }",
+            &[3],
+        );
+        let suspends: Vec<usize> = ssa
+            .iter()
+            .enumerate()
+            .filter_map(|(id, inst)| matches!(inst, Ssa::Suspend { .. }).then_some(id))
+            .collect();
+        assert_eq!(suspends.len(), 2);
+        // First suspension: nothing is live (`n` was consumed as the
+        // argument). Second: `a` (the first resume value) is live.
+        assert_eq!(
+            suspension_frame(&ssa, suspends[0]).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(suspension_frame(&ssa, suspends[1]).unwrap(), vec![1]);
+    }
+}
 // General straight-line SSA lowering: each definition has a unique immutable slot.
 fn ssa_to_slots(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
     if ssa.len() > MAX_TOKENS {
@@ -769,11 +909,79 @@ fn ssa_to_slots(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
                 }
                 code.extend([Inst::Load(lhs), Inst::Load(rhs), Inst::Checked(op)]);
             }
+            // Suspension has no synchronous MIR form; fail closed.
+            Ssa::Suspend { .. } => return Err(Error::Unsupported),
         }
         code.push(Inst::Save(id));
     }
     code.push(Inst::Load(result));
     verify(code)
+}
+
+/// Live definitions at a suspension point: SSA ids defined before
+/// `suspend_id` and transitively used by instructions after it. This is
+/// exactly the frame a stackless state machine must carry across the
+/// resume; the suspension's own argument is consumed before suspension
+/// and is therefore not part of the frame. Forward references and a
+/// non-suspension `suspend_id` fail closed.
+// Analysis groundwork for state-machine emission; exercised by tests
+// until codegen consumes it.
+#[allow(dead_code)]
+fn suspension_frame(ssa: &[Ssa], suspend_id: usize) -> Result<Vec<usize>, Error> {
+    if ssa.len() > MAX_TOKENS {
+        return Err(Error::Limit);
+    }
+    let Some(Ssa::Suspend { arg }) = ssa.get(suspend_id).copied() else {
+        return Err(Error::Syntax);
+    };
+    if arg >= suspend_id {
+        return Err(Error::Syntax);
+    }
+    let operands = |inst: Ssa| -> Result<Vec<usize>, Error> {
+        match inst {
+            Ssa::Const(_) => Ok(Vec::new()),
+            Ssa::Binary { lhs, rhs, .. } => Ok(vec![lhs, rhs]),
+            Ssa::Suspend { arg } => Ok(vec![arg]),
+        }
+    };
+    // Seed with operands of instructions after the suspension, then walk
+    // backwards through definitions until no new live id appears. The
+    // suspension's own id is the resume value, supplied by the runtime,
+    // so it is not a pre-suspension frame entry.
+    let mut live: Vec<usize> = Vec::new();
+    for (idx, inst) in ssa[suspend_id + 1..].iter().enumerate() {
+        let id = suspend_id + 1 + idx;
+        for op in operands(*inst)? {
+            if op >= id {
+                return Err(Error::Syntax);
+            }
+            if op < suspend_id && !live.contains(&op) {
+                live.push(op);
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for id in live.clone() {
+            // A suspension's argument was consumed when it was issued;
+            // do not walk through it into pre-suspension definitions.
+            if matches!(ssa[id], Ssa::Suspend { .. }) {
+                continue;
+            }
+            for op in operands(ssa[id])? {
+                if op >= id {
+                    return Err(Error::Syntax);
+                }
+                if !live.contains(&op) {
+                    live.push(op);
+                    changed = true;
+                }
+            }
+        }
+    }
+    live.sort_unstable();
+    Ok(live)
 }
 struct VerifiedMir(Vec<Inst>);
 fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
@@ -1036,6 +1244,7 @@ fn checked_ssa_value(ssa: &[Ssa], result: usize) -> Result<i64, Error> {
                     Fault::DivisionByZero => Error::DivisionByZero,
                 })?
             }
+            Ssa::Suspend { .. } => return Err(Error::Unsupported),
         };
         values.push(value);
     }
@@ -1513,6 +1722,7 @@ mod ir_differential {
                     let b = *values.get(rhs).ok_or(Error::Syntax)?;
                     apply(op, a, b)?
                 }
+                Ssa::Suspend { .. } => return Err(Error::Unsupported),
             };
             values.push(value);
         }

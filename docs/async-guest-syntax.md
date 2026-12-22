@@ -1,11 +1,12 @@
 # Async guest syntax — design proposal (not implemented)
 
-Status: **partially implemented**. Parser, HIR (`HirKind::Suspend`) and the
+Status: **partially implemented**. Parser, HIR (`HirKind::Suspend`), the
 reference evaluator (`evaluate_args_with_upstream`, host-supplied `upstream`)
-support `await upstream(n)`; SSA lowering and codegen explicitly reject it
-(`Unsupported`) until state-machine lowering lands. The HTTP actor milestone
-still suspends on a host-side `Phase::Suspended` continuation. This document
-specifies what remains. It builds on
+and SSA lowering (`Ssa::Suspend`, with `suspension_frame` computing the live
+frame at each suspension point) support `await upstream(n)`; MIR/codegen
+explicitly reject it (`Unsupported`) until state-machine emission lands. The
+HTTP actor milestone still suspends on a host-side `Phase::Suspended`
+continuation. This document specifies what remains. It builds on
 [`stackless-continuation-safety.md`](stackless-continuation-safety.md) and
 `atto-source.wasm/contracts/v1/NIO_ACTOR_EXECUTION_V1.md`.
 
@@ -51,7 +52,7 @@ pub fnc main(n: int): int {
 - Cancellation transitions the frame through a `Cancelling` state to
   `Retired` exactly once; a cancelled continuation never resumes.
 
-## 4. Lowering plan (in order; steps 1 and the reference evaluator are done)
+## 4. Lowering plan (in order; steps 1–3 are done)
 
 1. **HIR** ✅: `await` is a suspension node (`HirKind::Suspend`) with the
    operation and its argument; only `upstream` is admitted, and `await` in
@@ -59,11 +60,14 @@ pub fnc main(n: int): int {
 2. **Reference evaluator** ✅: `evaluate_args_with_upstream` resolves
    `await upstream(n)` through a host-supplied function; without one it
    fails closed with `Unsupported`.
-3. **SSA**: split the straight-line body at suspension points into resume
-   blocks; live values become frame slots (generalizing the existing
-   `ssa_to_slots` path). `lower_ssa` currently rejects `Await`.
+3. **SSA** ✅: `await` lowers to `Ssa::Suspend { arg }` with the argument
+   lowered first; `suspension_frame` computes the exact live pre-suspension
+   definitions (the future frame) at each suspension point, stopping at
+   suspension boundaries. MIR lowering (`ssa_to_stack`/`ssa_to_slots`),
+   `cfg::validate_scalar`, and `checked_ssa_value` still reject `Suspend`.
 4. **Codegen**: emit a state-machine dispatch (iterative trampoline, not
-   recursive poll) that enters at the stored resume state.
+   recursive poll) that enters at the stored resume state, materializing
+   `suspension_frame` as frame slots.
 5. **Runtime**: replace the host `Phase::Suspended` bookkeeping with the
    guest frame; the completion envelope already carries `op_id` and
    `generation`, so the wakeup path is unchanged in shape.

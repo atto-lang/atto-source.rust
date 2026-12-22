@@ -97,10 +97,17 @@ fn verify(blocks:&[Block])->Result<(),Error> {
 
 pub(super) fn validate_scalar(ssa:&[Ssa],result:usize)->Result<(),Error> {
     if ssa.len()>MAX_TOKENS {return Err(Error::Limit);}
-    let defs=ssa.iter().enumerate().map(|(id,inst)|Def{id,value:match *inst {
-        Ssa::Const(_)=>Value::Int,
-        Ssa::Binary{lhs,rhs,..}=>Value::Checked(lhs,rhs),
-    }}).collect();
+    let mut defs=Vec::with_capacity(ssa.len());
+    for (id,inst) in ssa.iter().enumerate() {
+        let value=match *inst {
+            Ssa::Const(_)=>Value::Int,
+            Ssa::Binary{lhs,rhs,..}=>Value::Checked(lhs,rhs),
+            // Suspension is not a scalar value; state-machine lowering is
+            // required before any CFG form can represent it.
+            Ssa::Suspend{..}=>return Err(Error::Unsupported),
+        };
+        defs.push(Def{id,value});
+    }
     verify(&[Block{defs,term:Term::Return(result)}])
 }
 
