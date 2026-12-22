@@ -46,9 +46,14 @@ any actor is launched.
 ## Evidence boundary
 
 Host-runtime evidence with real guest sources. The `.atto` handlers are
-compiled (full front end + code generation) and evaluated on every request,
-and `tests/native.rs` differentially executes compiled guests natively on
-Linux x86-64. The actor path itself does not spawn a subprocess per request,
-and no TenantVM, async guest syntax, or cross-backend parity is claimed:
-suspension is a host continuation over a pure-scalar guest profile. Zero-step
-CI proves nothing; the evidence here is local `cargo test` execution.
+compiled (full front end + code generation) and evaluated on every request.
+`tests/guest_actors_native.rs` differentially executes the compiled
+parameterized handlers natively on Linux x86-64 (CI-gated; it compiles as
+an empty harness on other platforms), and `tests/native.rs` covers the
+scalar corpus. The actor path itself does not spawn a subprocess per
+request, and no TenantVM, async guest syntax, or cross-backend parity is
+claimed: suspension is a host continuation over a pure-scalar guest
+profile. Guest-level `await` is specified, not implemented, in
+[`async-guest-syntax.md`](async-guest-syntax.md). Zero-step CI proves
+nothing; the evidence here is local `cargo test` execution plus the
+exact-head `native.yml` run.

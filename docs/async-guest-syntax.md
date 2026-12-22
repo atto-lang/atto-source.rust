@@ -1,0 +1,83 @@
+# Async guest syntax — design proposal (not implemented)
+
+Status: **proposal only**. No parser, HIR, SSA, codegen, or runtime support
+exists for `await` in this crate. The HTTP actor milestone suspends on a
+host-side `Phase::Suspended` continuation; the guest profile is pure scalar.
+This document specifies what guest-level suspension would require before any
+code is written. It builds on
+[`stackless-continuation-safety.md`](stackless-continuation-safety.md) and
+`atto-source.wasm/contracts/v1/NIO_ACTOR_EXECUTION_V1.md`.
+
+## 1. Goal
+
+Let a guest handler suspend on an asynchronous operation and resume as a
+stackless continuation, so the actor's scheduler thread is freed while the
+operation is pending — the same shape the host runtime already demonstrates,
+but expressed in guest code instead of host `Phase` state.
+
+## 2. Syntax (proposed, minimal)
+
+```atto
+pub fnc main(n: int): int {
+    val upstream = await upstream(n);
+    return n * 2 + upstream;
+}
+```
+
+- `await` applies to a call to a **declared async operation**. The first
+  profile admits exactly one operation kind: `upstream(n)`, supplied by the
+  host through the actor's capability (never a shared agent or connection).
+- `await` is an expression producing the operation's `int` result. It may
+  appear only in a `val` initializer or the `return` expression — the same
+  straight-line positions the current profile admits. No loops, no nested
+  `await` inside arithmetic, no `await` inside `if` arms in v1.
+- An async function is marked explicitly, e.g. `pub async fnc main(...)`.
+  A synchronous `fnc` containing `await` is rejected before codegen.
+
+## 3. Continuation representation
+
+- Suspension lowers to an explicit **resume state**: a small integer state
+  id plus the live `val` slots, stored in the actor's frame — never a parked
+  thread or a native stack reference (per
+  `stackless-continuation-safety.md` P0).
+- The frame is charged (count and bytes) before allocation, with
+  overflow-safe accounting and rollback; exhaustion is a defined supervised
+  failure that reclaims exactly once and preserves healthy siblings.
+- Resume is **exclusive and generation-fenced**: a completion carries
+  `(op_id, generation)`; the actor resumes only if the generation matches
+  the current one and the deadline has not passed. Stale completions are
+  rejected and counted, never resumed.
+- Cancellation transitions the frame through a `Cancelling` state to
+  `Retired` exactly once; a cancelled continuation never resumes.
+
+## 4. Lowering plan (future work, in order)
+
+1. **HIR**: represent `await` as a suspension node with the operation and
+   its argument; resolve operation names against a host-declared table.
+2. **SSA**: split the straight-line body at suspension points into resume
+   blocks; live values become frame slots (generalizing the existing
+   `ssa_to_slots` path).
+3. **Codegen**: emit a state-machine dispatch (iterative trampoline, not
+   recursive poll) that enters at the stored resume state.
+4. **Runtime**: replace the host `Phase::Suspended` bookkeeping with the
+   guest frame; the completion envelope already carries `op_id` and
+   `generation`, so the wakeup path is unchanged in shape.
+
+## 5. Fail-closed boundaries
+
+- Unknown async operations, `await` in unsupported positions, async
+  functions calling async functions (nested suspension), and any construct
+  outside the straight-line profile are rejected **before** codegen.
+- No GC, no shared-memory access from isolated guests, no direct
+  connections: `upstream` goes through the host blocking pool only.
+- Single- and multi-threaded configurations must produce identical
+  results; polling vs. direct resume is an implementation choice, not a
+  semantic one.
+
+## 6. Qualification (required before any claim)
+
+Compile real positive/negative `.atto` guests: ready and pending `await`,
+deep nested suspension, cancellation/completion races, stale wakeups,
+quota exhaustion, sibling and supervisor survival on one worker, low
+native stack, cleanup exactly once. Record exact head/tree, target, mode,
+executed steps and outputs. Host models and zero-step CI are not evidence.
