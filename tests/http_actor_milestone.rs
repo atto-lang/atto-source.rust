@@ -123,11 +123,11 @@ fn overload_returns_503_from_bounded_mailbox() {
     // Flood the pooled shared actor: its mailbox holds at most one envelope.
     // Whether a given envelope finds the mailbox full is a race between the
     // reactor's decode drain and the scheduler, so flood in rounds until a
-    // rejection is observed (bounded; each round is 32 concurrent clients).
+    // rejection is observed (bounded; each round is 64 concurrent clients).
     let mut statuses = Vec::new();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let mut handles = Vec::new();
-        for _ in 0..32 {
+        for _ in 0..64 {
             handles.push(std::thread::spawn(move || get(port, "/shared?n=1")));
         }
         for h in handles {

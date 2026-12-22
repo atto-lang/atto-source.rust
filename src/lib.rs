@@ -1292,7 +1292,7 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
         };
         // Runtime locals retain their execution path until effect-aware folding is implemented.
         let mir = if folding && !runtime {
-            fold_if_agreed(evaluate(&e), checked_ssa_value(&ssa, result), mir)?
+            fold_if_agreed(evaluate(e), checked_ssa_value(&ssa, result), mir)?
         } else {
             mir
         };
