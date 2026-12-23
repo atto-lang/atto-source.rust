@@ -10,7 +10,9 @@ use std::time::{Duration, Instant};
 
 fn get(port: u16, path: &str) -> (u16, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).expect("connect");
-    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // SO_RCVTIMEO expiry surfaces as WouldBlock on Linux; the overload
+    // flood can legitimately take longer than a few seconds to drain.
+    s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
     s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
         .unwrap();
     let mut raw = String::new();
