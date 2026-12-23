@@ -32,18 +32,31 @@ pub enum LeaseError {
     Busy { owner: u32, generation: u32 },
     /// The generation counter reached its maximum; no new admission is allowed.
     Exhausted,
+    /// A token issued by a different live space cannot release this space.
+    WrongSpace,
     /// A release did not match the current owner and generation.
     NotOwner { owner: u32, generation: u32 },
 }
 
 /// Proof that a carrier owns a space at a specific generation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Lease {
+/// Borrowing the issuing table keeps its address stable for the token's lifetime.
+#[derive(Clone, Copy, Debug)]
+pub struct Lease<'space> {
+    space: &'space LeaseTable,
     carrier: u32,
     generation: u32,
 }
 
-impl Lease {
+impl PartialEq for Lease<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.space, other.space)
+            && self.carrier == other.carrier && self.generation == other.generation
+    }
+}
+
+impl Eq for Lease<'_> {}
+
+impl Lease<'_> {
     pub fn carrier(self) -> u32 { self.carrier }
     pub fn generation(self) -> u32 { self.generation }
 }
@@ -63,7 +76,7 @@ impl LeaseTable {
 
     /// Acquire the space without blocking. Returns `Busy` instead of waiting,
     /// which is what makes hold-and-wait structurally impossible for callers.
-    pub fn try_acquire(&self, carrier: u32) -> Result<Lease, LeaseError> {
+    pub fn try_acquire(&self, carrier: u32) -> Result<Lease<'_>, LeaseError> {
         if carrier == NO_OWNER { return Err(LeaseError::InvalidCarrier); }
         let mut word = self.state.load(Ordering::Acquire);
         loop {
@@ -79,7 +92,7 @@ impl LeaseTable {
             match self.state.compare_exchange_weak(
                 word, desired, Ordering::AcqRel, Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Lease { carrier, generation }),
+                Ok(_) => return Ok(Lease { space: self, carrier, generation }),
                 Err(observed) => word = observed,
             }
         }
@@ -87,7 +100,11 @@ impl LeaseTable {
 
     /// Release the space and advance its generation. A wrong owner or a stale
     /// generation is rejected and leaves the state unchanged.
-    pub fn release(&self, lease: Lease) -> Result<(), LeaseError> {
+    pub fn release(&self, lease: Lease<'_>) -> Result<(), LeaseError> {
+        // Carrier IDs and generations can coincide across independent spaces.
+        if !std::ptr::eq(self, lease.space) {
+            return Err(LeaseError::WrongSpace);
+        }
         let expected = ((lease.generation as u64) << 32) | lease.carrier as u64;
         let next_generation = lease.generation.checked_add(1).ok_or(LeaseError::Exhausted)?;
         let next = (next_generation as u64) << 32;
@@ -233,8 +250,26 @@ mod tests {
     #[test]
     fn generation_exhaustion_rejects_a_forged_release() {
         let table = LeaseTable { state: AtomicU64::new((u64::from(MAX_GENERATION)) << 32) };
-        let forged = Lease { carrier: 1, generation: MAX_GENERATION };
+        let forged = Lease { space: &table, carrier: 1, generation: MAX_GENERATION };
         assert_eq!(table.release(forged), Err(LeaseError::Exhausted));
+    }
+
+    #[test]
+    fn same_ticket_numbers_do_not_authorize_another_space() {
+        let left = LeaseTable::new();
+        let right = LeaseTable::new();
+        for generation in 0..3 {
+            let a = left.try_acquire(7).unwrap();
+            let b = right.try_acquire(7).unwrap();
+            assert_ne!(a, b);
+            assert_eq!(left.release(b), Err(LeaseError::WrongSpace));
+            assert_eq!(right.release(a), Err(LeaseError::WrongSpace));
+            assert_eq!(left.owner(), Some((7, generation)));
+            assert_eq!(right.owner(), Some((7, generation)));
+            left.release(a).unwrap();
+            assert!(matches!(right.try_acquire(9), Err(LeaseError::Busy { .. })));
+            right.release(b).unwrap();
+        }
     }
 
     #[test]
