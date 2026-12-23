@@ -10,7 +10,27 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if a.len() == 1 && a[0] == "--help" {
-        println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT | attoc-rust compile --optimize FILE -o OUTPUT");
+        println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT | attoc-rust compile --optimize FILE -o OUTPUT | attoc-rust --emit-header=atto FILE | attoc-rust --emit-header=c FILE | attoc-rust --emit-abi FILE");
+        return Ok(());
+    }
+    if a.len() == 2
+        && (a[0] == "--emit-header=atto" || a[0] == "--emit-header=c" || a[0] == "--emit-abi")
+    {
+        let mut source = String::new();
+        fs::File::open(&a[1])
+            .map_err(|e| e.to_string())?
+            .take((atto_rust::MAX_SOURCE + 1) as u64)
+            .read_to_string(&mut source)
+            .map_err(|e| e.to_string())?;
+        let text = if a[0] == "--emit-header=atto" {
+            atto_rust::header::emit_attoh(&source)
+        } else if a[0] == "--emit-header=c" {
+            atto_rust::header::emit_c_header(&source)
+        } else {
+            atto_rust::header::emit_abi(&source)
+        }
+        .map_err(|e| format!("E_{e:?}").to_uppercase())?;
+        print!("{text}");
         return Ok(());
     }
     let (input, output, folding) = if a.len() == 2 && a[0] == "--check" {

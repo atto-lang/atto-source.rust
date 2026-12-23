@@ -5,6 +5,7 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 mod cfg;
 pub mod context;
+pub mod header;
 pub mod http_actor;
 pub mod runtime;
 
@@ -500,6 +501,40 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         runtime,
         result,
         param_count,
+    })
+}
+
+/// The checked signature of the single exported function this backend
+/// supports: `pub fnc main(params: int): int`. Header generation derives
+/// from this, never from source text, so body-only changes cannot alter
+/// the emitted interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionSignature {
+    /// Exported function name (always `main` in this backend).
+    pub name: String,
+    /// Parameter names in declaration order; every parameter is `int`.
+    pub params: Vec<String>,
+}
+
+impl FunctionSignature {
+    /// C ABI symbol for this function.
+    pub fn c_symbol(&self) -> String {
+        format!("atto_{}", self.name)
+    }
+}
+
+/// Parse and return the checked signature of a program.
+pub fn function_signature(source: &str) -> Result<FunctionSignature, Error> {
+    let program = parse_hir(source)?;
+    let params = program
+        .bindings
+        .iter()
+        .take(program.param_count)
+        .map(|b| b.name.clone())
+        .collect();
+    Ok(FunctionSignature {
+        name: "main".to_owned(),
+        params,
     })
 }
 
