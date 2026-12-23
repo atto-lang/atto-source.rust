@@ -945,6 +945,103 @@ mod suspension_tests {
         );
     }
     #[test]
+    fn guest_frame_suspends_and_resumes() {
+        let src = "pub fnc main(n: int): int { val doubled = n * 2; val u = await upstream(n); return doubled + u; }";
+        let frame = match run_guest(src, &[3]).unwrap() {
+            GuestOutcome::Suspended(f) => f,
+            other => panic!("expected suspension, got {other:?}"),
+        };
+        assert_eq!(
+            frame,
+            GuestFrame {
+                state: 1,
+                arg: 3,
+                values: vec![3, 2, 6],
+            }
+        );
+        // Byte form round-trips through the ELF frame-record layout.
+        assert_eq!(GuestFrame::from_bytes(&frame.to_bytes()).unwrap(), frame);
+        assert_eq!(
+            resume_guest(src, &[3], &frame, 103).unwrap(),
+            GuestOutcome::Done(109)
+        );
+        // A non-suspending guest completes directly.
+        assert_eq!(
+            run_guest("pub fnc main(n: int): int { return n + 1; }", &[3]).unwrap(),
+            GuestOutcome::Done(4)
+        );
+    }
+    #[test]
+    fn guest_frame_chains_multiple_awaits() {
+        let src = "pub fnc main(n: int): int { val a = await upstream(n); val b = await upstream(a); return a + b; }";
+        let first = match run_guest(src, &[3]).unwrap() {
+            GuestOutcome::Suspended(f) => f,
+            other => panic!("expected suspension, got {other:?}"),
+        };
+        assert_eq!(
+            first,
+            GuestFrame {
+                state: 1,
+                arg: 3,
+                values: Vec::new(),
+            }
+        );
+        let second = match resume_guest(src, &[3], &first, 103).unwrap() {
+            GuestOutcome::Suspended(f) => f,
+            other => panic!("expected second suspension, got {other:?}"),
+        };
+        assert_eq!(
+            second,
+            GuestFrame {
+                state: 2,
+                arg: 103,
+                values: vec![103],
+            }
+        );
+        assert_eq!(
+            resume_guest(src, &[3], &second, 203).unwrap(),
+            GuestOutcome::Done(306)
+        );
+    }
+    #[test]
+    fn guest_frame_rejects_bad_resume() {
+        let src = "pub fnc main(n: int): int { val u = await upstream(n); return u; }";
+        let frame = match run_guest(src, &[3]).unwrap() {
+            GuestOutcome::Suspended(f) => f,
+            other => panic!("expected suspension, got {other:?}"),
+        };
+        // State 0 is fresh, not a resume point; wrong frame arity fails closed.
+        assert_eq!(
+            resume_guest(
+                src,
+                &[3],
+                &GuestFrame {
+                    state: 0,
+                    ..frame.clone()
+                },
+                103
+            ),
+            Err(Error::Syntax)
+        );
+        assert_eq!(
+            resume_guest(
+                src,
+                &[3],
+                &GuestFrame {
+                    values: vec![1],
+                    ..frame.clone()
+                },
+                103
+            ),
+            Err(Error::Syntax)
+        );
+        assert_eq!(GuestFrame::from_bytes(&[0; 8]), Err(Error::Syntax));
+        assert_eq!(
+            GuestFrame::from_bytes(&frame.to_bytes()[..16]),
+            Err(Error::Syntax)
+        );
+    }
+    #[test]
     fn state_machine_compiles_to_elf() {
         // compile_args must accept suspending programs now; the ELF is
         // exercised end-to-end by the Linux differential test.
@@ -1606,6 +1703,172 @@ fn compile_with_folding(source: &str, folding: bool) -> Result<Vec<u8>, Error> {
 /// Compile a parameterized program with parameters bound to `args`.
 pub fn compile_args(source: &str, args: &[i64]) -> Result<Vec<u8>, Error> {
     compile_expr(&parse_args(source, args)?, false)
+}
+
+/// A stackless guest continuation: the frame record a suspending guest
+/// carries across an `await`. `values` are the `suspension_frame` slot
+/// values, in frame order. The byte form is the same record the native
+/// state machine writes on suspension: `[state, arg, count, values...]`,
+/// each an 8-byte little-endian i64.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestFrame {
+    pub state: usize,
+    pub arg: i64,
+    pub values: Vec<i64>,
+}
+impl GuestFrame {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 * (3 + self.values.len()));
+        out.extend_from_slice(&(self.state as i64).to_le_bytes());
+        out.extend_from_slice(&self.arg.to_le_bytes());
+        out.extend_from_slice(&(self.values.len() as i64).to_le_bytes());
+        for v in &self.values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
+        let read = |off: usize| -> Result<i64, Error> {
+            let chunk = bytes.get(off..off + 8).ok_or(Error::Syntax)?;
+            Ok(i64::from_le_bytes(
+                chunk.try_into().map_err(|_| Error::Syntax)?,
+            ))
+        };
+        let state = read(0)?;
+        let arg = read(8)?;
+        let count = read(16)?;
+        if state < 0 || count < 0 || count > MAX_TOKENS as i64 {
+            return Err(Error::Syntax);
+        }
+        if bytes.len() != 24 + 8 * count as usize {
+            return Err(Error::Syntax);
+        }
+        let mut values = Vec::with_capacity(count as usize);
+        for i in 0..count as usize {
+            values.push(read(24 + 8 * i)?);
+        }
+        Ok(Self {
+            state: state as usize,
+            arg,
+            values,
+        })
+    }
+}
+
+/// Outcome of running a guest to its next suspension point (or completion).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GuestOutcome {
+    Done(i64),
+    Suspended(GuestFrame),
+}
+
+/// Run a parameterized guest from the start, executing its state machine
+/// until it completes or suspends on `await upstream(arg)`. Admission
+/// through `compile_args` (full compiler, including state-machine ELF
+/// emission) precedes execution, so a program that cannot be compiled
+/// fails closed here too.
+pub fn run_guest(source: &str, args: &[i64]) -> Result<GuestOutcome, Error> {
+    compile_args(source, args)?;
+    let mut ssa = Vec::new();
+    let result = lower_ssa(&parse_args(source, args)?, &mut ssa)?;
+    let machine = ssa_to_state_machine(&ssa, result)?;
+    execute_segment(&machine, 0, &[], &mut vec![None; ssa.len()])
+}
+
+/// Resume a suspended guest at `frame.state`, feeding `frame.values` then
+/// `resume_value` as the segment's stdin. May suspend again (multiple
+/// `await`s); the caller issues a new upstream operation for the new frame.
+pub fn resume_guest(
+    source: &str,
+    args: &[i64],
+    frame: &GuestFrame,
+    resume_value: i64,
+) -> Result<GuestOutcome, Error> {
+    compile_args(source, args)?;
+    let mut ssa = Vec::new();
+    let result = lower_ssa(&parse_args(source, args)?, &mut ssa)?;
+    let machine = ssa_to_state_machine(&ssa, result)?;
+    if frame.state == 0 || frame.state >= machine.0.len() {
+        return Err(Error::Syntax);
+    }
+    // The resume segment's leading Read/Save pairs restore the frame
+    // values, then the resume value; the frame must match exactly.
+    let mut leading_reads = 0usize;
+    let mut it = machine.0[frame.state].code.iter();
+    while let (Some(StateInst::Read), Some(StateInst::Save(_))) = (it.next(), it.next()) {
+        leading_reads += 1;
+    }
+    if leading_reads == 0 || frame.values.len() + 1 != leading_reads {
+        return Err(Error::Syntax);
+    }
+    let mut inputs = frame.values.clone();
+    inputs.push(resume_value);
+    execute_segment(&machine, frame.state, &inputs, &mut vec![None; ssa.len()])
+}
+
+fn execute_segment(
+    machine: &VerifiedStateMachine,
+    start: usize,
+    inputs: &[i64],
+    slots: &mut [Option<i64>],
+) -> Result<GuestOutcome, Error> {
+    let mut stack: Vec<i64> = Vec::new();
+    let mut next_input = 0usize;
+    for inst in &machine.0[start].code {
+        match inst {
+            StateInst::Const(n) => stack.push(*n),
+            StateInst::Checked(op) => {
+                let rhs = stack.pop().ok_or(Error::Syntax)?;
+                let lhs = stack.pop().ok_or(Error::Syntax)?;
+                let operation = match op {
+                    Op::Add => arithmetic_reference::Operation::Add,
+                    Op::Sub => arithmetic_reference::Operation::Sub,
+                    Op::Mul => arithmetic_reference::Operation::Mul,
+                    Op::Div => arithmetic_reference::Operation::Div,
+                    Op::Rem => arithmetic_reference::Operation::Rem,
+                    Op::Mod => arithmetic_reference::Operation::Mod,
+                };
+                stack.push(arithmetic_reference::checked(operation, lhs, rhs).map_err(
+                    |fault| match fault {
+                        arithmetic_reference::Fault::Overflow => Error::Overflow,
+                        arithmetic_reference::Fault::DivisionByZero => Error::DivisionByZero,
+                    },
+                )?);
+            }
+            StateInst::Load(slot) => {
+                stack.push(slots.get(*slot).copied().flatten().ok_or(Error::Syntax)?)
+            }
+            StateInst::Save(slot) => {
+                let value = stack.pop().ok_or(Error::Syntax)?;
+                let target = slots.get_mut(*slot).ok_or(Error::Syntax)?;
+                if target.is_some() {
+                    return Err(Error::Syntax);
+                }
+                *target = Some(value);
+            }
+            StateInst::Read => {
+                let value = inputs.get(next_input).copied().ok_or(Error::Syntax)?;
+                next_input += 1;
+                stack.push(value);
+            }
+            StateInst::Suspend { state, frame } => {
+                let arg = stack.pop().ok_or(Error::Syntax)?;
+                let mut values = Vec::with_capacity(frame.len());
+                for fid in frame {
+                    values.push(slots.get(*fid).copied().flatten().ok_or(Error::Syntax)?);
+                }
+                return Ok(GuestOutcome::Suspended(GuestFrame {
+                    state: *state,
+                    arg,
+                    values,
+                }));
+            }
+        }
+    }
+    if next_input != inputs.len() || stack.len() != 1 {
+        return Err(Error::Syntax);
+    }
+    Ok(GuestOutcome::Done(stack.pop().ok_or(Error::Syntax)?))
 }
 
 fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
