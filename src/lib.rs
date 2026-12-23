@@ -5,6 +5,7 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 mod cfg;
 pub mod runtime;
+pub mod context;
 
 #[derive(Clone, Copy, Debug)]
 pub enum Op { Add, Sub, Mul, Div, Rem, Mod }
