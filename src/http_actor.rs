@@ -28,9 +28,13 @@
 //! MIR -> ELF emission) as an admission gate, then executed through
 //! [`crate::evaluate_args`]. Native ELF execution of these handlers is
 //! proven separately by the differential tests in `tests/native.rs`; the
-//! actor path itself does not spawn a subprocess per request. No TenantVM
-//! or async guest syntax is claimed: suspension is a host continuation,
-//! the guest profile is pure scalar.
+//! actor path itself does not spawn a subprocess per request. The
+//! `/isolated` handler (`actors/isolated_async.atto`) suspends on
+//! `await upstream(n)`: the actor stores the guest [`crate::GuestFrame`]
+//! (state, argument, live frame values) in its [`Phase`], the upstream
+//! pool completes the operation, and the actor resumes the guest frame
+//! through [`crate::resume_guest`] — no host-side arithmetic stands in
+//! for the guest continuation.
 
 use crate::runtime::LeaseTable;
 use std::collections::{HashMap, VecDeque};
@@ -158,12 +162,28 @@ impl GuestProgram {
         crate::compile_args(self.template, &args)?;
         crate::evaluate_args(self.template, &args)
     }
+    /// Run a suspending handler from the start, returning its guest frame
+    /// at the first `await` (or the final value if it completes).
+    pub fn suspend(&self, inputs: &[(&str, i64)]) -> Result<crate::GuestOutcome, crate::Error> {
+        let args = self.args(inputs)?;
+        crate::run_guest(self.template, &args)
+    }
+    /// Resume a suspended handler at its stored guest frame.
+    pub fn resume_with_args(
+        &self,
+        args: &[i64],
+        frame: &crate::GuestFrame,
+        value: i64,
+    ) -> Result<crate::GuestOutcome, crate::Error> {
+        crate::resume_guest(self.template, args, frame, value)
+    }
 }
 
 /// The guest handlers Granddad launches, loaded and validated at startup.
 pub struct GuestPrograms {
     pub shared: GuestProgram,
     pub isolated: GuestProgram,
+    pub isolated_async: GuestProgram,
     pub fail: GuestProgram,
 }
 impl GuestPrograms {
@@ -179,6 +199,11 @@ impl GuestPrograms {
                 template: include_str!("../actors/isolated.atto"),
                 params: &["n", "upstream"],
             },
+            isolated_async: GuestProgram {
+                name: "isolated_async",
+                template: include_str!("../actors/isolated_async.atto"),
+                params: &["n"],
+            },
             fail: GuestProgram {
                 name: "fail",
                 template: include_str!("../actors/fail.atto"),
@@ -191,6 +216,22 @@ impl GuestPrograms {
             return Err(crate::Error::Unsupported);
         }
         if programs.isolated.run(&[("n", 0), ("upstream", 0)])? != 0 {
+            return Err(crate::Error::Unsupported);
+        }
+        // The suspending handler must suspend with the expected frame and
+        // resume to the expected value before any actor is launched.
+        let frame = match programs.isolated_async.suspend(&[("n", 0)])? {
+            crate::GuestOutcome::Suspended(f) => f,
+            _ => return Err(crate::Error::Unsupported),
+        };
+        if frame.state != 1 || frame.arg != 0 || frame.values != [0, 2, 0] {
+            return Err(crate::Error::Unsupported);
+        }
+        if programs
+            .isolated_async
+            .resume_with_args(&[0], &frame, 100)?
+            != crate::GuestOutcome::Done(100)
+        {
             return Err(crate::Error::Unsupported);
         }
         if programs.fail.run(&[("divisor", 1)])? != 1 {
@@ -289,14 +330,18 @@ impl Mailbox {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Phase {
     Ready,
+    /// Suspended on a guest `await`: the continuation is the guest frame
+    /// (resume state, upstream argument, live frame values) plus the
+    /// bound parameter values needed to re-lower the handler on resume.
     Suspended {
         op_id: u64,
         deadline: Instant,
         conn_id: u64,
-        n: i64,
+        frame: crate::GuestFrame,
+        args: Vec<i64>,
     },
     Cancelling,
     Retired,
@@ -684,21 +729,42 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                     } else {
                         Instant::now() + Duration::from_millis(shared.config.deadline_ms)
                     };
-                    let op_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-                    {
-                        let mut st = actor.state.lock().unwrap();
-                        st.phase = Phase::Suspended {
-                            op_id,
-                            deadline,
-                            conn_id,
-                            n,
-                        };
+                    match shared.guests.isolated_async.suspend(&[("n", n)]) {
+                        Ok(crate::GuestOutcome::Done(result)) => {
+                            shared
+                                .codec
+                                .encode(conn_id, 200, format!("isolated:{result}"));
+                            actor.retire();
+                        }
+                        Ok(crate::GuestOutcome::Suspended(frame)) => {
+                            let op_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+                            {
+                                let mut st = actor.state.lock().unwrap();
+                                st.phase = Phase::Suspended {
+                                    op_id,
+                                    deadline,
+                                    conn_id,
+                                    frame: frame.clone(),
+                                    args: vec![n],
+                                };
+                            }
+                            shared.metrics.suspended.fetch_add(1, Ordering::Relaxed);
+                            // Async upstream op on the blocking pool; actor
+                            // thread is free. The op carries the guest
+                            // frame's argument, not host state.
+                            let _ = shared.upstream_tx.send((
+                                Arc::clone(actor),
+                                op_id,
+                                frame.arg,
+                                deadline,
+                            ));
+                        }
+                        Err(_) => {
+                            shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                            shared.codec.encode(conn_id, 500, "actor failed".into());
+                            shared.restart(actor);
+                        }
                     }
-                    shared.metrics.suspended.fetch_add(1, Ordering::Relaxed);
-                    // Async upstream op on the blocking pool; actor thread is free.
-                    let _ = shared
-                        .upstream_tx
-                        .send((Arc::clone(actor), op_id, n, deadline));
                 }
                 "/fail" => {
                     shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
@@ -727,15 +793,22 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 let _ = actor.lease.release(lease);
                 return;
             }
-            let (deadline, cancelled, stored_conn, n) = {
+            let (deadline, cancelled, stored_conn, frame, args) = {
                 let st = actor.state.lock().unwrap();
-                match st.phase {
+                match &st.phase {
                     Phase::Suspended {
                         op_id: cur,
                         deadline,
                         conn_id: c,
-                        n,
-                    } if cur == op_id => (deadline, st.cancel_requested, c, n),
+                        frame,
+                        args,
+                    } if *cur == op_id => (
+                        *deadline,
+                        st.cancel_requested,
+                        *c,
+                        frame.clone(),
+                        args.clone(),
+                    ),
                     _ => {
                         let _ = actor.lease.release(lease);
                         return;
@@ -753,17 +826,49 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 shared.codec.encode(stored_conn, 504, "cancelled".into());
                 actor.retire();
             } else {
-                // Resume the stackless continuation: state is in `Phase`, not a stack.
-                let result = shared
+                // Resume the guest frame: state is in the frame, not a stack.
+                match shared
                     .guests
-                    .isolated
-                    .run(&[("n", n), ("upstream", value)])
-                    .unwrap_or(-1);
-                shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
-                shared
-                    .codec
-                    .encode(stored_conn, 200, format!("isolated:{result}"));
-                actor.retire();
+                    .isolated_async
+                    .resume_with_args(&args, &frame, value)
+                {
+                    Ok(crate::GuestOutcome::Done(result)) => {
+                        shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
+                        shared
+                            .codec
+                            .encode(stored_conn, 200, format!("isolated:{result}"));
+                        actor.retire();
+                    }
+                    Ok(crate::GuestOutcome::Suspended(new_frame)) => {
+                        // A second `await`: re-suspend with a fresh op.
+                        shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
+                        let new_deadline =
+                            Instant::now() + Duration::from_millis(shared.config.deadline_ms);
+                        let new_op_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let mut st = actor.state.lock().unwrap();
+                            st.phase = Phase::Suspended {
+                                op_id: new_op_id,
+                                deadline: new_deadline,
+                                conn_id: stored_conn,
+                                frame: new_frame.clone(),
+                                args,
+                            };
+                        }
+                        shared.metrics.suspended.fetch_add(1, Ordering::Relaxed);
+                        let _ = shared.upstream_tx.send((
+                            Arc::clone(actor),
+                            new_op_id,
+                            new_frame.arg,
+                            new_deadline,
+                        ));
+                    }
+                    Err(_) => {
+                        shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                        shared.codec.encode(stored_conn, 500, "actor failed".into());
+                        shared.restart(actor);
+                    }
+                }
             }
         }
     }
@@ -911,14 +1016,14 @@ impl HttpServer {
             let shared = Arc::clone(&shared);
             handles.push(std::thread::spawn(move || {
                 while !shared.shutdown.load(Ordering::Relaxed) {
-                    let Ok((actor, op_id, n, deadline)) =
+                    let Ok((actor, op_id, arg, deadline)) =
                         upstream_rx.recv_timeout(Duration::from_millis(10))
                     else {
                         continue;
                     };
                     std::thread::sleep(Duration::from_millis(shared.config.upstream_delay_ms));
                     let gen = actor.generation();
-                    let value = 100 + n;
+                    let value = 100 + arg;
                     if actor
                         .mailbox
                         .try_push(Envelope::Completion {
@@ -1052,6 +1157,29 @@ mod tests {
             Err(crate::Error::DivisionByZero)
         );
         assert_eq!(guests.fail.run(&[("divisor", 2)]).unwrap(), 0);
+    }
+    #[test]
+    fn isolated_async_suspends_on_guest_frame_and_resumes() {
+        let guests = GuestPrograms::load().unwrap();
+        let frame = match guests.isolated_async.suspend(&[("n", 3)]).unwrap() {
+            crate::GuestOutcome::Suspended(f) => f,
+            other => panic!("expected suspension, got {other:?}"),
+        };
+        assert_eq!(
+            frame,
+            crate::GuestFrame {
+                state: 1,
+                arg: 3,
+                values: vec![3, 2, 6],
+            }
+        );
+        assert_eq!(
+            guests
+                .isolated_async
+                .resume_with_args(&[3], &frame, 103)
+                .unwrap(),
+            crate::GuestOutcome::Done(109)
+        );
     }
     #[test]
     fn guest_missing_parameter_fails_closed() {
