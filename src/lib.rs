@@ -1498,7 +1498,7 @@ fn emit_state_machine(
     code.extend([0; 4]);
     code.extend([0x48, 0x69, 0xc1, 0x0a, 0, 0, 0]); // imul rcx, rcx, 10
     code.extend([0x48, 0x0f, 0xb6, 0xc0]); // movzx eax, al
-    code.extend([0x48, 0x01, 0xc8]); // add rcx, rax
+    code.extend([0x48, 0x01, 0xc1]); // add rcx, rax
     code.extend([0x48, 0xff, 0xc6]); // inc rsi
     let back = parse_loop as i64 - (code.len() as i64 + 2);
     code.extend([0xeb, back as u8]); // jmp parse_loop
