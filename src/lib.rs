@@ -1483,6 +1483,7 @@ fn emit_state_machine(
     code.extend([0x48, 0x31, 0xc9]); // xor rcx, rcx (fresh)
     code.extend([0xeb, 0]); // jmp alloc
     let jmp_alloc_off = code.len() - 1;
+    let parse_start = code.len();
     code.extend([0x48, 0x8b, 0x74, 0x24, 0x10]); // mov rsi, [rsp+16] (argv[1])
     code.extend([0x48, 0x31, 0xc9]); // xor rcx, rcx
     let parse_loop = code.len();
@@ -1501,7 +1502,11 @@ fn emit_state_machine(
     code.extend([0x48, 0xff, 0xc6]); // inc rsi
     let back = parse_loop as i64 - (code.len() as i64 + 2);
     code.extend([0xeb, back as u8]); // jmp parse_loop
-    patch_forward8(code, jae_off)?;
+    {
+        let distance = parse_start as i64 - (jae_off as i64 + 1);
+        *code.get_mut(jae_off).ok_or(Error::Limit)? =
+            i8::try_from(distance).map_err(|_| Error::Limit)? as u8;
+    }
     patch_forward8(code, jmp_alloc_off)?;
     patch_forward8(code, je_done_off)?;
     code.extend([0x48, 0x81, 0xec]);
