@@ -1,0 +1,4 @@
+pub fnc main(n: int, upstream: int): int {
+    val doubled = n * 2;
+    return doubled + upstream;
+}

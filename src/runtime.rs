@@ -50,15 +50,20 @@ pub struct Lease<'space> {
 impl PartialEq for Lease<'_> {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.space, other.space)
-            && self.carrier == other.carrier && self.generation == other.generation
+            && self.carrier == other.carrier
+            && self.generation == other.generation
     }
 }
 
 impl Eq for Lease<'_> {}
 
 impl Lease<'_> {
-    pub fn carrier(self) -> u32 { self.carrier }
-    pub fn generation(self) -> u32 { self.generation }
+    pub fn carrier(self) -> u32 {
+        self.carrier
+    }
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
 }
 
 /// One exclusive, generation-fenced lease over a mutable space.
@@ -72,12 +77,18 @@ pub struct LeaseTable {
 }
 
 impl LeaseTable {
-    pub const fn new() -> Self { Self { state: AtomicU64::new(0) } }
+    pub const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+        }
+    }
 
     /// Acquire the space without blocking. Returns `Busy` instead of waiting,
     /// which is what makes hold-and-wait structurally impossible for callers.
     pub fn try_acquire(&self, carrier: u32) -> Result<Lease<'_>, LeaseError> {
-        if carrier == NO_OWNER { return Err(LeaseError::InvalidCarrier); }
+        if carrier == NO_OWNER {
+            return Err(LeaseError::InvalidCarrier);
+        }
         let mut word = self.state.load(Ordering::Acquire);
         loop {
             let owner = word as u32;
@@ -90,9 +101,18 @@ impl LeaseTable {
             }
             let desired = ((generation as u64) << 32) | carrier as u64;
             match self.state.compare_exchange_weak(
-                word, desired, Ordering::AcqRel, Ordering::Acquire,
+                word,
+                desired,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
-                Ok(_) => return Ok(Lease { space: self, carrier, generation }),
+                Ok(_) => {
+                    return Ok(Lease {
+                        space: self,
+                        carrier,
+                        generation,
+                    })
+                }
                 Err(observed) => word = observed,
             }
         }
@@ -106,9 +126,15 @@ impl LeaseTable {
             return Err(LeaseError::WrongSpace);
         }
         let expected = ((lease.generation as u64) << 32) | lease.carrier as u64;
-        let next_generation = lease.generation.checked_add(1).ok_or(LeaseError::Exhausted)?;
+        let next_generation = lease
+            .generation
+            .checked_add(1)
+            .ok_or(LeaseError::Exhausted)?;
         let next = (next_generation as u64) << 32;
-        match self.state.compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire) {
+        match self
+            .state
+            .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => Ok(()),
             Err(observed) => Err(LeaseError::NotOwner {
                 owner: observed as u32,
@@ -121,11 +147,17 @@ impl LeaseTable {
     pub fn owner(&self) -> Option<(u32, u32)> {
         let word = self.state.load(Ordering::Acquire);
         let owner = word as u32;
-        if owner == NO_OWNER { None } else { Some((owner, (word >> 32) as u32)) }
+        if owner == NO_OWNER {
+            None
+        } else {
+            Some((owner, (word >> 32) as u32))
+        }
     }
 
     /// Generation of the current free state (also valid while held).
-    pub fn generation(&self) -> u32 { (self.state.load(Ordering::Acquire) >> 32) as u32 }
+    pub fn generation(&self) -> u32 {
+        (self.state.load(Ordering::Acquire) >> 32) as u32
+    }
 }
 
 /// The next unit of scheduler work.
@@ -151,7 +183,11 @@ pub struct TurnScheduler {
     guest_turns: u64,
 }
 
-impl Default for TurnScheduler { fn default() -> Self { Self::new() } }
+impl Default for TurnScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl TurnScheduler {
     pub const fn new() -> Self {
@@ -172,12 +208,22 @@ impl TurnScheduler {
     }
 
     /// Queue one host-only unit of work; it never touches guest storage.
-    pub fn enqueue_host(&mut self) { self.host_jobs += 1; }
+    pub fn enqueue_host(&mut self) {
+        self.host_jobs += 1;
+    }
 
-    pub fn pending_guests(&self) -> usize { self.guests.len() }
-    pub fn pending_host(&self) -> usize { self.host_jobs }
-    pub fn host_streak(&self) -> u8 { self.host_streak }
-    pub fn guest_turns(&self) -> u64 { self.guest_turns }
+    pub fn pending_guests(&self) -> usize {
+        self.guests.len()
+    }
+    pub fn pending_host(&self) -> usize {
+        self.host_jobs
+    }
+    pub fn host_streak(&self) -> u8 {
+        self.host_streak
+    }
+    pub fn guest_turns(&self) -> u64 {
+        self.guest_turns
+    }
 
     /// Choose the next turn. Guest work wins when no host work is pending or
     /// when the host streak has reached its bound; otherwise host work runs.
@@ -214,8 +260,8 @@ impl TurnScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::Arc;
 
     #[test]
     fn lease_is_exclusive_and_generation_fenced() {
@@ -224,21 +270,35 @@ mod tests {
         assert_eq!(first.carrier(), 7);
         assert_eq!(first.generation(), 0);
         assert_eq!(table.owner(), Some((7, 0)));
-        assert_eq!(table.try_acquire(8), Err(LeaseError::Busy { owner: 7, generation: 0 }));
+        assert_eq!(
+            table.try_acquire(8),
+            Err(LeaseError::Busy {
+                owner: 7,
+                generation: 0
+            })
+        );
         assert_eq!(table.release(first), Ok(()));
         assert_eq!(table.owner(), None);
         assert_eq!(table.generation(), 1);
         let second = table.try_acquire(8).unwrap();
         assert_eq!(second.generation(), 1);
         // The released first lease is stale, not a valid way back in.
-        assert!(matches!(table.release(first), Err(LeaseError::NotOwner { owner: 8, generation: 1 })));
+        assert!(matches!(
+            table.release(first),
+            Err(LeaseError::NotOwner {
+                owner: 8,
+                generation: 1
+            })
+        ));
         assert_eq!(table.release(second), Ok(()));
         assert_eq!(table.try_acquire(0), Err(LeaseError::InvalidCarrier));
     }
 
     #[test]
     fn generation_exhaustion_fails_closed_and_never_wraps() {
-        let table = LeaseTable { state: AtomicU64::new((u64::from(MAX_GENERATION - 1)) << 32) };
+        let table = LeaseTable {
+            state: AtomicU64::new((u64::from(MAX_GENERATION - 1)) << 32),
+        };
         let last = table.try_acquire(1).unwrap();
         assert_eq!(last.generation(), MAX_GENERATION - 1);
         assert_eq!(table.release(last), Ok(()));
@@ -249,8 +309,14 @@ mod tests {
 
     #[test]
     fn generation_exhaustion_rejects_a_forged_release() {
-        let table = LeaseTable { state: AtomicU64::new((u64::from(MAX_GENERATION)) << 32) };
-        let forged = Lease { space: &table, carrier: 1, generation: MAX_GENERATION };
+        let table = LeaseTable {
+            state: AtomicU64::new((u64::from(MAX_GENERATION)) << 32),
+        };
+        let forged = Lease {
+            space: &table,
+            carrier: 1,
+            generation: MAX_GENERATION,
+        };
         assert_eq!(table.release(forged), Err(LeaseError::Exhausted));
     }
 
@@ -301,7 +367,11 @@ mod tests {
                 });
             }
         });
-        assert_eq!(overlaps.load(Ordering::Relaxed), 0, "two carriers overlapped");
+        assert_eq!(
+            overlaps.load(Ordering::Relaxed),
+            0,
+            "two carriers overlapped"
+        );
         assert!(acquisitions.load(Ordering::Relaxed) > 0);
         assert_eq!(table.owner(), None);
     }
@@ -309,7 +379,9 @@ mod tests {
     #[test]
     fn fifo_admission_preserves_request_order() {
         let mut scheduler = TurnScheduler::new();
-        for carrier in [3, 1, 2] { scheduler.enqueue_guest(carrier); }
+        for carrier in [3, 1, 2] {
+            scheduler.enqueue_guest(carrier);
+        }
         assert_eq!(scheduler.next_turn(), Turn::Guest(3));
         assert_eq!(scheduler.next_turn(), Turn::Guest(1));
         assert_eq!(scheduler.next_turn(), Turn::Guest(2));
@@ -321,19 +393,33 @@ mod tests {
     fn host_streak_is_bounded_while_guest_work_is_pending() {
         let mut scheduler = TurnScheduler::new();
         scheduler.enqueue_guest(9);
-        for _ in 0..32 { scheduler.enqueue_host(); }
+        for _ in 0..32 {
+            scheduler.enqueue_host();
+        }
         let mut streak = 0u8;
         let mut max_streak = 0u8;
         let mut guest_at = None;
         for turn in 0..64 {
             match scheduler.next_turn() {
-                Turn::HostOnly => { streak += 1; max_streak = max_streak.max(streak); }
-                Turn::Guest(9) => { guest_at = Some(turn); streak = 0; }
+                Turn::HostOnly => {
+                    streak += 1;
+                    max_streak = max_streak.max(streak);
+                }
+                Turn::Guest(9) => {
+                    guest_at = Some(turn);
+                    streak = 0;
+                }
                 other => panic!("unexpected {other:?}"),
             }
-            if guest_at.is_some() { break; }
+            if guest_at.is_some() {
+                break;
+            }
         }
-        assert_eq!(guest_at, Some(MAX_HOST_STREAK as usize), "guest must be forced after the host bound");
+        assert_eq!(
+            guest_at,
+            Some(MAX_HOST_STREAK as usize),
+            "guest must be forced after the host bound"
+        );
         assert_eq!(max_streak, MAX_HOST_STREAK);
     }
 
@@ -344,7 +430,10 @@ mod tests {
         let mut guest_at = None;
         for turn in 0..1_000 {
             scheduler.enqueue_host();
-            if scheduler.next_turn() == Turn::Guest(4) { guest_at = Some(turn); break; }
+            if scheduler.next_turn() == Turn::Guest(4) {
+                guest_at = Some(turn);
+                break;
+            }
         }
         let served = guest_at.expect("guest starved by host flood");
         assert!(served <= MAX_HOST_STREAK as usize);
@@ -354,7 +443,9 @@ mod tests {
     fn bigger_host_bound_is_observable_and_still_bounded() {
         let mut scheduler = TurnScheduler::new().with_host_bound(2);
         scheduler.enqueue_guest(1);
-        for _ in 0..8 { scheduler.enqueue_host(); }
+        for _ in 0..8 {
+            scheduler.enqueue_host();
+        }
         assert_eq!(scheduler.next_turn(), Turn::HostOnly);
         assert_eq!(scheduler.next_turn(), Turn::HostOnly);
         assert_eq!(scheduler.next_turn(), Turn::Guest(1));

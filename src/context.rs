@@ -8,7 +8,10 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TryRecvError};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind { Granddad, Actor }
+pub enum Kind {
+    Granddad,
+    Actor,
+}
 
 /// Live keys retain distinct allocation identities even across restarts.
 #[derive(Debug)]
@@ -48,24 +51,41 @@ pub enum Turn<F, T> {
 
 impl<F, T> Context<F, T> {
     pub fn new(kind: Kind, capacity: NonZeroUsize) -> Self {
-        Self { kind, capacity, pending: VecDeque::new() }
+        Self {
+            kind,
+            capacity,
+            pending: VecDeque::new(),
+        }
     }
 
-    pub fn kind(&self) -> Kind { self.kind }
-    pub fn pending(&self) -> usize { self.pending.len() }
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+    pub fn pending(&self) -> usize {
+        self.pending.len()
+    }
 
     /// Reserve before dispatch. On overload return the unmodified frame.
     pub fn suspend(&mut self, frame: F) -> Result<(Key, Completion<T>), F> {
-        if self.pending.len() >= self.capacity.get() { return Err(frame); }
+        if self.pending.len() >= self.capacity.get() {
+            return Err(frame);
+        }
         let identity = Arc::new(());
         let key = Key(Arc::clone(&identity));
         let (sender, inbox) = sync_channel(1);
-        self.pending.push_back(Pending { identity, frame, inbox });
+        self.pending.push_back(Pending {
+            identity,
+            frame,
+            inbox,
+        });
         Ok((key, Completion(sender)))
     }
 
     pub fn cancel(&mut self, key: &Key) -> Option<F> {
-        let i = self.pending.iter().position(|p| Arc::ptr_eq(&key.0, &p.identity))?;
+        let i = self
+            .pending
+            .iter()
+            .position(|p| Arc::ptr_eq(&key.0, &p.identity))?;
         self.pending.remove(i).map(|p| p.frame)
     }
 
@@ -107,7 +127,7 @@ mod tests {
 
     #[test]
     fn stale_and_foreign_keys_cannot_cancel_a_replacement() {
-        let make = || Context::<u32,u32>::new(Kind::Actor, NonZeroUsize::MIN);
+        let make = || Context::<u32, u32>::new(Kind::Actor, NonZeroUsize::MIN);
         let mut a = make();
         let mut b = make();
         let (old, late) = a.suspend(1).unwrap();
@@ -123,8 +143,8 @@ mod tests {
         assert_eq!(fresh.publish(12), Err(12));
         new.publish(13).unwrap();
         other.publish(14).unwrap();
-        assert_eq!(replacement.poll_turn(), Some(Turn::Resume(1,13)));
-        assert_eq!(b.poll_turn(), Some(Turn::Resume(1,14)));
+        assert_eq!(replacement.poll_turn(), Some(Turn::Resume(1, 13)));
+        assert_eq!(b.poll_turn(), Some(Turn::Resume(1, 14)));
     }
 
     #[test]
@@ -146,11 +166,16 @@ mod tests {
             let frame = Rc::new(7);
             let (key, tx) = c.suspend(Rc::clone(&frame)).unwrap();
             if threaded {
-                thread::spawn(move || tx.publish(8)).join().unwrap().unwrap();
+                thread::spawn(move || tx.publish(8))
+                    .join()
+                    .unwrap()
+                    .unwrap();
             } else {
                 tx.publish(8).unwrap();
             }
-            let Some(Turn::Resume(f, 8)) = c.poll_turn() else { panic!("missing result") };
+            let Some(Turn::Resume(f, 8)) = c.poll_turn() else {
+                panic!("missing result")
+            };
             assert!(Rc::ptr_eq(&f, &frame));
             assert!(c.cancel(&key).is_none());
             assert!(c.poll_turn().is_none());
