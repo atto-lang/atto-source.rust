@@ -7,7 +7,7 @@ mod cfg;
 pub mod http_actor;
 pub mod runtime;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Add,
     Sub,
@@ -890,6 +890,73 @@ mod suspension_tests {
         );
         assert_eq!(suspension_frame(&ssa, suspends[1]).unwrap(), vec![1]);
     }
+    #[test]
+    fn state_machine_splits_at_suspends_and_restores_frames() {
+        let (ssa, result) = lower(
+            "pub fnc main(n: int): int { val doubled = n * 2; val u = await upstream(n); return doubled + u; }",
+            &[3],
+        );
+        let machine = ssa_to_state_machine(&ssa, result).unwrap();
+        assert_eq!(machine.0.len(), 2);
+        // First segment ends in Suspend carrying the live frame [0, 1, 2].
+        assert!(matches!(
+            machine.0[0].code.last(),
+            Some(StateInst::Suspend { state: 1, frame }) if frame == &[0, 1, 2]
+        ));
+        // Resume segment restores frame slots, then the resume value.
+        assert_eq!(
+            machine.0[1].code[..6],
+            [
+                StateInst::Read,
+                StateInst::Save(0),
+                StateInst::Read,
+                StateInst::Save(1),
+                StateInst::Read,
+                StateInst::Save(2),
+            ]
+        );
+        assert_eq!(
+            machine.0[1].code[6..],
+            [
+                StateInst::Read,
+                StateInst::Save(3),
+                StateInst::Load(2),
+                StateInst::Load(3),
+                StateInst::Checked(Op::Add),
+                StateInst::Save(4),
+                StateInst::Load(4),
+            ]
+        );
+    }
+    #[test]
+    fn state_machine_rejects_forward_refs_and_bad_result() {
+        assert_eq!(
+            ssa_to_state_machine(&[Ssa::Suspend { arg: 1 }, Ssa::Const(1)], 1),
+            Err(Error::Syntax)
+        );
+        let (ssa, _) = lower(
+            "pub fnc main(n: int): int { val u = await upstream(n); return u; }",
+            &[3],
+        );
+        assert_eq!(ssa_to_state_machine(&ssa, ssa.len()), Err(Error::Syntax));
+        assert_eq!(
+            ssa_to_state_machine(&vec![Ssa::Const(0); MAX_TOKENS + 1], 0),
+            Err(Error::Limit)
+        );
+    }
+    #[test]
+    fn state_machine_compiles_to_elf() {
+        // compile_args must accept suspending programs now; the ELF is
+        // exercised end-to-end by the Linux differential test.
+        let elf = compile_args(
+            "pub fnc main(n: int): int { val u = await upstream(n); return n * 2 + u; }",
+            &[3],
+        )
+        .unwrap();
+        assert_eq!(&elf[..4], b"\x7fELF");
+        // A non-suspending program still takes the synchronous path.
+        assert!(compile_args("pub fnc main(n: int): int { return n + 1; }", &[3]).is_ok());
+    }
 }
 // General straight-line SSA lowering: each definition has a unique immutable slot.
 fn ssa_to_slots(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
@@ -924,9 +991,6 @@ fn ssa_to_slots(ssa: &[Ssa], result: usize) -> Result<VerifiedMir, Error> {
 /// resume; the suspension's own argument is consumed before suspension
 /// and is therefore not part of the frame. Forward references and a
 /// non-suspension `suspend_id` fail closed.
-// Analysis groundwork for state-machine emission; exercised by tests
-// until codegen consumes it.
-#[allow(dead_code)]
 fn suspension_frame(ssa: &[Ssa], suspend_id: usize) -> Result<Vec<usize>, Error> {
     if ssa.len() > MAX_TOKENS {
         return Err(Error::Limit);
@@ -982,6 +1046,144 @@ fn suspension_frame(ssa: &[Ssa], suspend_id: usize) -> Result<Vec<usize>, Error>
     }
     live.sort_unstable();
     Ok(live)
+}
+/// State-machine instruction: the slot-based form a suspending program
+/// lowers to. Segments are straight-line; a non-final segment ends in
+/// `Suspend`, and a resume segment begins by restoring its frame slots
+/// and the resume value from stdin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StateInst {
+    Const(i64),
+    Checked(Op),
+    Load(usize),
+    Save(usize),
+    /// Push the next 8-byte little-endian i64 from stdin (resume input).
+    Read,
+    /// Terminal: pop the upstream argument, write the frame record
+    /// (state, arg, frame values) to stdout, and exit 72.
+    Suspend {
+        state: usize,
+        frame: Vec<usize>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StateSegment {
+    code: Vec<StateInst>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VerifiedStateMachine(Vec<StateSegment>);
+
+/// Split straight-line SSA at suspension points into verified segments.
+/// Each resume segment restores `suspension_frame` slots and the resume
+/// value (in that order) before continuing; the final segment ends with
+/// `Load(result)`. Forward references and malformed segments fail closed.
+fn ssa_to_state_machine(ssa: &[Ssa], result: usize) -> Result<VerifiedStateMachine, Error> {
+    if ssa.len() > MAX_TOKENS {
+        return Err(Error::Limit);
+    }
+    if result >= ssa.len() {
+        return Err(Error::Syntax);
+    }
+    let mut segments: Vec<Vec<StateInst>> = vec![Vec::new()];
+    for (id, inst) in ssa.iter().enumerate() {
+        match *inst {
+            Ssa::Const(n) => {
+                let seg = segments.last_mut().unwrap();
+                seg.push(StateInst::Const(n));
+                seg.push(StateInst::Save(id));
+            }
+            Ssa::Binary { op, lhs, rhs } => {
+                if lhs >= id || rhs >= id {
+                    return Err(Error::Syntax);
+                }
+                let seg = segments.last_mut().unwrap();
+                seg.push(StateInst::Load(lhs));
+                seg.push(StateInst::Load(rhs));
+                seg.push(StateInst::Checked(op));
+                seg.push(StateInst::Save(id));
+            }
+            Ssa::Suspend { arg } => {
+                if arg >= id {
+                    return Err(Error::Syntax);
+                }
+                let frame = suspension_frame(ssa, id)?;
+                let state = segments.len();
+                let seg = segments.last_mut().unwrap();
+                seg.push(StateInst::Load(arg));
+                seg.push(StateInst::Suspend {
+                    state,
+                    frame: frame.clone(),
+                });
+                // Resume segment: restore frame slots, then the resume
+                // value bound to the suspension's own id.
+                let mut next = Vec::new();
+                for fid in frame {
+                    next.push(StateInst::Read);
+                    next.push(StateInst::Save(fid));
+                }
+                next.push(StateInst::Read);
+                next.push(StateInst::Save(id));
+                segments.push(next);
+            }
+        }
+    }
+    segments.last_mut().unwrap().push(StateInst::Load(result));
+    for (i, seg) in segments.iter().enumerate() {
+        verify_state_segment(seg, i + 1 == segments.len())?;
+    }
+    Ok(VerifiedStateMachine(
+        segments
+            .into_iter()
+            .map(|code| StateSegment { code })
+            .collect(),
+    ))
+}
+
+fn verify_state_segment(code: &[StateInst], final_segment: bool) -> Result<(), Error> {
+    let mut depth = 0usize;
+    let mut written: Vec<usize> = Vec::new();
+    for (i, inst) in code.iter().enumerate() {
+        match *inst {
+            StateInst::Const(_) | StateInst::Read => depth += 1,
+            StateInst::Checked(_) => {
+                if depth < 2 {
+                    return Err(Error::Syntax);
+                }
+                depth -= 1;
+            }
+            StateInst::Load(slot) => {
+                if !written.contains(&slot) {
+                    return Err(Error::Syntax);
+                }
+                depth += 1;
+            }
+            StateInst::Save(slot) => {
+                if depth != 1 || written.contains(&slot) || slot >= MAX_TOKENS {
+                    return Err(Error::Syntax);
+                }
+                depth = 0;
+                written.push(slot);
+            }
+            StateInst::Suspend { .. } => {
+                if final_segment || i + 1 != code.len() || depth != 1 {
+                    return Err(Error::Syntax);
+                }
+                depth = 0;
+            }
+        }
+        if depth > MAX_TOKENS {
+            return Err(Error::Limit);
+        }
+    }
+    if !final_segment && !matches!(code.last(), Some(StateInst::Suspend { .. })) {
+        return Err(Error::Syntax);
+    }
+    if final_segment && depth != 1 {
+        return Err(Error::Syntax);
+    }
+    Ok(())
 }
 struct VerifiedMir(Vec<Inst>);
 fn verify(code: Vec<Inst>) -> Result<VerifiedMir, Error> {
@@ -1159,6 +1361,138 @@ fn emit(
     code.push(0x58); // sole verified result
     Ok(())
 }
+fn emit_exit(code: &mut Vec<u8>, status: u8) {
+    code.extend([0xbf, status, 0, 0, 0, 0xb8, 60, 0, 0, 0, 0x0f, 0x05]);
+}
+/// Emit a verified state machine. Entry parses `argv[1]` as the resume
+/// state (absent = fresh, state 0), allocates the fixed slot frame, and
+/// dispatches iteratively to the stored segment. A `Suspend` writes the
+/// frame record (state, arg, count, frame values) to stdout and exits
+/// 72; a resume segment reads frame values then the resume value from
+/// stdin. Bad states and short reads exit 73. The final segment leaves
+/// the result in rax for the shared epilogue.
+fn emit_state_machine(
+    machine: &VerifiedStateMachine,
+    code: &mut Vec<u8>,
+    branches: &mut Vec<usize>,
+    zero_branches: &mut Vec<usize>,
+) -> Result<(), Error> {
+    // rcx = resume state; parse argv[1] when argc >= 2.
+    code.extend([0x48, 0x8b, 0x04, 0x24]); // mov rax, [rsp] (argc)
+    code.extend([0x48, 0x83, 0xf8, 0x02]); // cmp rax, 2
+    code.extend([0x73, 0]); // jae parse
+    let jae_off = code.len() - 1;
+    code.extend([0x48, 0x31, 0xc9]); // xor rcx, rcx (fresh)
+    code.extend([0xeb, 0]); // jmp alloc
+    let jmp_alloc_off = code.len() - 1;
+    code.extend([0x48, 0x8b, 0x74, 0x24, 0x10]); // mov rsi, [rsp+16] (argv[1])
+    code.extend([0x48, 0x31, 0xc9]); // xor rcx, rcx
+    let parse_loop = code.len();
+    code.extend([0x0f, 0xb6, 0x06]); // movzx eax, byte ptr [rsi]
+    code.extend([0x84, 0xc0]); // test al, al
+    code.extend([0x74, 0]); // je parse_done
+    let je_done_off = code.len() - 1;
+    code.extend([0x2c, 0x30]); // sub al, '0'
+    code.extend([0x80, 0xf8, 0x09]); // cmp al, 9
+    code.extend([0x0f, 0x87]); // ja bad_state (rel32)
+    let bad_patches = vec![code.len()];
+    code.extend([0; 4]);
+    code.extend([0x48, 0x69, 0xc1, 0x0a]); // imul rcx, rcx, 10
+    code.extend([0x48, 0x0f, 0xb6, 0xc0]); // movzx eax, al
+    code.extend([0x48, 0x01, 0xc8]); // add rcx, rax
+    code.extend([0x48, 0xff, 0xc6]); // inc rsi
+    let back = parse_loop as i64 - (code.len() as i64 + 2);
+    code.extend([0xeb, back as u8]); // jmp parse_loop
+    patch_forward8(code, jae_off)?;
+    patch_forward8(code, jmp_alloc_off)?;
+    patch_forward8(code, je_done_off)?;
+    code.extend([0x48, 0x81, 0xec]);
+    code.extend(((MAX_TOKENS * 8) as u32).to_le_bytes());
+    code.extend([0x48, 0x89, 0xe5]); // mov rbp, rsp
+                                     // Dispatch on rcx to segment starts; fall through to bad_state.
+    let mut dispatch_patches: Vec<(usize, usize)> = Vec::new();
+    for k in 0..machine.0.len() {
+        code.extend([0x48, 0x81, 0xf9]);
+        code.extend((k as u32).to_le_bytes()); // cmp rcx, k
+        code.extend([0x0f, 0x84]); // je segment k (rel32)
+        dispatch_patches.push((code.len(), k));
+        code.extend([0; 4]);
+    }
+    code.extend([0xe9]); // jmp bad_state (rel32)
+    let jmp_bad_off = code.len();
+    code.extend([0; 4]);
+    let bad_state = code.len();
+    emit_exit(code, 73);
+    let mut starts = Vec::with_capacity(machine.0.len());
+    for segment in &machine.0 {
+        starts.push(code.len());
+        for inst in &segment.code {
+            match inst {
+                StateInst::Const(n) => {
+                    code.extend([0x48, 0xb8]);
+                    code.extend(n.to_le_bytes());
+                    code.push(0x50);
+                }
+                StateInst::Checked(op) => emit_checked(op, code, branches, zero_branches)?,
+                StateInst::Load(slot) => {
+                    code.extend([0x48, 0x8b, 0x85]);
+                    code.extend(((slot * 8) as u32).to_le_bytes());
+                    code.push(0x50);
+                }
+                StateInst::Save(slot) => {
+                    code.extend([0x58, 0x48, 0x89, 0x85]);
+                    code.extend(((slot * 8) as u32).to_le_bytes());
+                }
+                StateInst::Read => {
+                    code.extend([0x48, 0x83, 0xec, 0x08]); // sub rsp, 8
+                    code.extend([0x48, 0xc7, 0xc7, 0, 0, 0, 0]); // mov rdi, 0
+                    code.extend([0x48, 0x89, 0xe6]); // mov rsi, rsp
+                    code.extend([0x48, 0xc7, 0xc2, 8, 0, 0, 0]); // mov rdx, 8
+                    code.extend([0x48, 0xc7, 0xc0, 0, 0, 0, 0]); // mov rax, 0
+                    code.extend([0x0f, 0x05]); // syscall
+                    code.extend([0x48, 0x83, 0xf8, 0x08]); // cmp rax, 8
+                    code.extend([0x74, 0]); // je ok
+                    let je_ok_off = code.len() - 1;
+                    emit_exit(code, 73);
+                    patch_forward8(code, je_ok_off)?;
+                }
+                StateInst::Suspend { state, frame } => {
+                    code.push(0x58); // pop rax (arg)
+                    let buf = 8 * (3 + frame.len());
+                    code.extend([0x48, 0x81, 0xec]);
+                    code.extend((buf as u32).to_le_bytes()); // sub rsp, buf
+                    code.extend([0x48, 0xc7, 0x04, 0x24]);
+                    code.extend((*state as u32).to_le_bytes()); // mov [rsp], state
+                    code.extend([0x48, 0x89, 0x44, 0x24, 0x08]); // mov [rsp+8], rax
+                    code.extend([0x48, 0xc7, 0x44, 0x24, 0x10]);
+                    code.extend((frame.len() as u32).to_le_bytes()); // mov [rsp+16], count
+                    for (i, fid) in frame.iter().enumerate() {
+                        code.extend([0x48, 0x8b, 0x85]);
+                        code.extend(((*fid * 8) as u32).to_le_bytes()); // mov rax, [rbp+fid*8]
+                        code.extend([0x48, 0x89, 0x84, 0x24]);
+                        code.extend(((24 + 8 * i) as u32).to_le_bytes()); // mov [rsp+24+8*i], rax
+                    }
+                    code.extend([0x48, 0xc7, 0xc7, 1, 0, 0, 0]); // mov rdi, 1
+                    code.extend([0x48, 0x89, 0xe6]); // mov rsi, rsp
+                    code.extend([0x48, 0xc7, 0xc2]);
+                    code.extend((buf as u32).to_le_bytes()); // mov rdx, buf
+                    code.extend([0x48, 0xc7, 0xc0, 1, 0, 0, 0]); // mov rax, 1
+                    code.extend([0x0f, 0x05]); // syscall
+                    emit_exit(code, 72);
+                }
+            }
+        }
+    }
+    code.push(0x58); // sole verified result
+    for (off, k) in dispatch_patches {
+        patch_forward32(code, off, starts[k])?;
+    }
+    patch_forward32(code, jmp_bad_off, bad_state)?;
+    for off in bad_patches {
+        patch_forward32(code, off, bad_state)?;
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod mir_tests {
     use super::*;
@@ -1283,20 +1617,27 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
     } else {
         let mut ssa = Vec::new();
         let result = lower_ssa(e, &mut ssa)?;
-        cfg::validate_scalar(&ssa, result)?;
-        let runtime = matches!(e, Expr::Block(_, _));
-        let mir = if runtime {
-            ssa_to_slots(&ssa, result)?
+        if ssa.iter().any(|inst| matches!(inst, Ssa::Suspend { .. })) {
+            // State-machine emission: suspending programs have no
+            // synchronous MIR form and are never folded.
+            let machine = ssa_to_state_machine(&ssa, result)?;
+            emit_state_machine(&machine, &mut code, &mut branches, &mut zero_branches)?;
         } else {
-            ssa_to_stack(&ssa, result)?
-        };
-        // Runtime locals retain their execution path until effect-aware folding is implemented.
-        let mir = if folding && !runtime {
-            fold_if_agreed(evaluate(e), checked_ssa_value(&ssa, result), mir)?
-        } else {
-            mir
-        };
-        emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
+            cfg::validate_scalar(&ssa, result)?;
+            let runtime = matches!(e, Expr::Block(_, _));
+            let mir = if runtime {
+                ssa_to_slots(&ssa, result)?
+            } else {
+                ssa_to_stack(&ssa, result)?
+            };
+            // Runtime locals retain their execution path until effect-aware folding is implemented.
+            let mir = if folding && !runtime {
+                fold_if_agreed(evaluate(e), checked_ssa_value(&ssa, result), mir)?
+            } else {
+                mir
+            };
+            emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
+        }
     }
     code.extend([
         0x50, 0xb8, 1, 0, 0, 0, 0xbf, 1, 0, 0, 0, 0x48, 0x89, 0xe6, 0xba, 8, 0, 0, 0, 0x0f, 0x05,
@@ -1506,8 +1847,9 @@ mod async_tests {
         let src = "pub fnc main(n: int): int { return await upstream(n); }";
         // No host function: the reference evaluator rejects suspension.
         assert_eq!(evaluate_args(src, &[3]), Err(Error::Unsupported));
-        // Codegen has no state-machine lowering yet: fail closed.
-        assert_eq!(compile_args(src, &[3]), Err(Error::Unsupported));
+        // Codegen now emits a state machine for bound parameters; the
+        // unbound `compile` entry point still fails closed on parameters.
+        assert!(compile_args(src, &[3]).is_ok());
         assert_eq!(compile(src), Err(Error::Unsupported));
         // Unknown operation and await in a const initializer are rejected.
         assert!(matches!(

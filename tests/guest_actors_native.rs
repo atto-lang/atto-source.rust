@@ -64,3 +64,52 @@ fn actor_guest_handlers_execute_natively() {
     check(fail, &[2], &dir, "fail-2");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn run_guest_with(path: &std::path::Path, args: &[&str], stdin: &[u8]) -> std::process::Output {
+    for _ in 0..100 {
+        match std::process::Command::new(path)
+            .args(args)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+        {
+            Ok(mut child) => {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(stdin).unwrap();
+                return child.wait_with_output().unwrap();
+            }
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) => panic!("failed to execute {}: {e}", path.display()),
+        }
+    }
+    panic!("guest {} remained busy (ETXTBSY)", path.display());
+}
+
+fn le(values: &[i64]) -> Vec<u8> {
+    values.iter().flat_map(|n| n.to_le_bytes()).collect()
+}
+
+#[test]
+fn suspending_guest_resumes_from_frame_record() {
+    let dir = std::env::temp_dir().join(format!("atto-rust-suspend-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let src = "pub fnc main(n: int): int { val doubled = n * 2; val u = await upstream(n); return doubled + u; }";
+    let path = dir.join("suspending");
+    std::fs::write(&path, compile_args(src, &[3]).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    // Fresh run suspends: exit 72, frame record (state, arg, count, frame).
+    let first = run_guest_with(&path, &[], &[]);
+    assert_eq!(first.status.code(), Some(72));
+    assert_eq!(first.stdout, le(&[1, 3, 3, 3, 2, 6]));
+    // Resume at state 1 with the frame values then the upstream result.
+    let resumed = run_guest_with(&path, &["1"], &le(&[3, 2, 6, 103]));
+    assert!(resumed.status.success());
+    assert_eq!(resumed.stdout, 109i64.to_le_bytes());
+    // Bad state and short stdin fail closed with exit 73.
+    assert_eq!(run_guest_with(&path, &["9"], &[]).status.code(), Some(73));
+    assert_eq!(
+        run_guest_with(&path, &["1"], &le(&[3, 2])).status.code(),
+        Some(73)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,12 +1,16 @@
 # Async guest syntax — design proposal (not implemented)
 
 Status: **partially implemented**. Parser, HIR (`HirKind::Suspend`), the
-reference evaluator (`evaluate_args_with_upstream`, host-supplied `upstream`)
-and SSA lowering (`Ssa::Suspend`, with `suspension_frame` computing the live
-frame at each suspension point) support `await upstream(n)`; MIR/codegen
-explicitly reject it (`Unsupported`) until state-machine emission lands. The
-HTTP actor milestone still suspends on a host-side `Phase::Suspended`
-continuation. This document specifies what remains. It builds on
+reference evaluator (`evaluate_args_with_upstream`, host-supplied `upstream`),
+SSA lowering (`Ssa::Suspend`, with `suspension_frame` computing the live
+frame at each suspension point), and state-machine codegen
+(`ssa_to_state_machine` / `emit_state_machine`: entry dispatches on
+`argv[1]` resume state, `Suspend` writes a frame record and exits 72,
+resume segments restore frame slots then the resume value from stdin)
+support `await upstream(n)`. The synchronous MIR paths still reject
+`Suspend` (`Unsupported`). The HTTP actor milestone still suspends on a
+host-side `Phase::Suspended` continuation. This document specifies what
+remains. It builds on
 [`stackless-continuation-safety.md`](stackless-continuation-safety.md) and
 `atto-source.wasm/contracts/v1/NIO_ACTOR_EXECUTION_V1.md`.
 
@@ -65,9 +69,13 @@ pub fnc main(n: int): int {
    definitions (the future frame) at each suspension point, stopping at
    suspension boundaries. MIR lowering (`ssa_to_stack`/`ssa_to_slots`),
    `cfg::validate_scalar`, and `checked_ssa_value` still reject `Suspend`.
-4. **Codegen**: emit a state-machine dispatch (iterative trampoline, not
-   recursive poll) that enters at the stored resume state, materializing
-   `suspension_frame` as frame slots.
+4. **Codegen** ✅: `ssa_to_state_machine` splits SSA at suspension points
+   into verified segments (resume segments restore `suspension_frame`
+   slots, then the resume value); `emit_state_machine` dispatches on the
+   `argv[1]` resume state and writes the frame record on suspension.
+   Exercised by the Linux differential test
+   `suspending_guest_resumes_from_frame_record` (not yet executed on
+   Linux — GitHub `native.yml` is zero-step).
 5. **Runtime**: replace the host `Phase::Suspended` bookkeeping with the
    guest frame; the completion envelope already carries `op_id` and
    `generation`, so the wakeup path is unchanged in shape.
