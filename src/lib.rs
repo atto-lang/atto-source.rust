@@ -1496,7 +1496,7 @@ fn emit_state_machine(
     code.extend([0x0f, 0x87]); // ja bad_state (rel32)
     let bad_patches = vec![code.len()];
     code.extend([0; 4]);
-    code.extend([0x48, 0x69, 0xc1, 0x0a, 0, 0, 0]); // imul rcx, rcx, 10
+    code.extend([0x48, 0x69, 0xc9, 0x0a, 0, 0, 0]); // imul rcx, rcx, 10
     code.extend([0x48, 0x0f, 0xb6, 0xc0]); // movzx eax, al
     code.extend([0x48, 0x01, 0xc1]); // add rcx, rax
     code.extend([0x48, 0xff, 0xc6]); // inc rsi
