@@ -20,7 +20,7 @@ jobs:
       - name: Check lease models and negative controls
         run: |
           printf 'unsat\nunsat\nunsat\nunsat\nsat\nsat\n' > expected
-          for model in verification/single-space-lease.smt2 verification/lease-exhaustion.smt2 verification/space-identity.smt2 verification/completion.smt2; do
+          for model in verification/single-space-lease.smt2 verification/lease-exhaustion.smt2 verification/space-identity.smt2 verification/completion.smt2 verification/reply-budget.smt2; do
             sha256sum "$model"
             z3 "$model" > observed
             cat observed
