@@ -4,7 +4,7 @@
 //! `verification/race-freedom.smt2`, `verification/deadlock-freedom.smt2` and
 //! `verification/starvation-freedom.smt2` describe:
 //!
-//! - a generation-fenced lease with compare-and-swap admission, stale/wrong
+//! - a generation-fenced lease with CAS or try-lock admission, stale/wrong
 //!   owner rejection and fail-closed generation exhaustion;
 //! - a FIFO turn scheduler that bounds consecutive host-only turns while guest
 //!   work is pending.
@@ -16,7 +16,8 @@
 pub mod admission;
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+pub(crate) mod word;
+use word::Word;
 
 /// No carrier owns the space.
 const NO_OWNER: u32 = 0;
@@ -30,6 +31,8 @@ pub const MAX_HOST_STREAK: u8 = 4;
 pub enum LeaseError {
     /// Carrier id zero is reserved for "no owner".
     InvalidCarrier,
+    /// A fallback transition is in progress. Retry without dropping queued work.
+    Contended,
     /// Another carrier currently owns the space.
     Busy { owner: u32, generation: u32 },
     /// The generation counter reached its maximum; no new admission is allowed.
@@ -70,29 +73,27 @@ impl Lease<'_> {
 
 /// One exclusive, generation-fenced lease over a mutable space.
 ///
-/// The owner and generation share one atomic word: `generation << 32 | owner`.
+/// The owner and generation share one synchronized word: `generation << 32 | owner`.
 /// A release advances the generation and clears the owner in the same
-/// compare-and-swap, so a stale lease can never resurrect ownership.
+/// transition, so a stale lease can never resurrect ownership.
 #[derive(Debug, Default)]
 pub struct LeaseTable {
-    state: AtomicU64,
+    state: Word,
 }
 
 impl LeaseTable {
     pub const fn new() -> Self {
         Self {
-            state: AtomicU64::new(0),
+            state: Word::new(0),
         }
     }
 
-    /// Acquire the space without blocking. Returns `Busy` instead of waiting,
-    /// which is what makes hold-and-wait structurally impossible for callers.
+    /// Admission never waits on a mutex. A caller can retry Busy or Contended.
     pub fn try_acquire(&self, carrier: u32) -> Result<Lease<'_>, LeaseError> {
         if carrier == NO_OWNER {
             return Err(LeaseError::InvalidCarrier);
         }
-        let mut word = self.state.load(Ordering::Acquire);
-        loop {
+        let claimed = self.state.try_update(LeaseError::Contended, |word| {
             let owner = word as u32;
             let generation = (word >> 32) as u32;
             if owner != NO_OWNER {
@@ -101,23 +102,13 @@ impl LeaseTable {
             if generation == MAX_GENERATION {
                 return Err(LeaseError::Exhausted);
             }
-            let desired = ((generation as u64) << 32) | carrier as u64;
-            match self.state.compare_exchange_weak(
-                word,
-                desired,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Ok(Lease {
-                        space: self,
-                        carrier,
-                        generation,
-                    })
-                }
-                Err(observed) => word = observed,
-            }
-        }
+            Ok(((generation as u64) << 32) | carrier as u64)
+        })?;
+        Ok(Lease {
+            space: self,
+            carrier,
+            generation: (claimed >> 32) as u32,
+        })
     }
 
     /// Release the space and advance its generation. A wrong owner or a stale
@@ -133,21 +124,21 @@ impl LeaseTable {
             .checked_add(1)
             .ok_or(LeaseError::Exhausted)?;
         let next = (next_generation as u64) << 32;
-        match self
-            .state
-            .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
-        {
-            Ok(_) => Ok(()),
-            Err(observed) => Err(LeaseError::NotOwner {
-                owner: observed as u32,
-                generation: (observed >> 32) as u32,
-            }),
-        }
+        self.state.update(|observed| {
+            if observed != expected {
+                return Err(LeaseError::NotOwner {
+                    owner: observed as u32,
+                    generation: (observed >> 32) as u32,
+                });
+            }
+            Ok(next)
+        })?;
+        Ok(())
     }
 
     /// Current owner and generation, if the space is held.
     pub fn owner(&self) -> Option<(u32, u32)> {
-        let word = self.state.load(Ordering::Acquire);
+        let word = self.state.load();
         let owner = word as u32;
         if owner == NO_OWNER {
             None
@@ -158,7 +149,7 @@ impl LeaseTable {
 
     /// Generation of the current free state (also valid while held).
     pub fn generation(&self) -> u32 {
-        (self.state.load(Ordering::Acquire) >> 32) as u32
+        (self.state.load() >> 32) as u32
     }
 }
 
@@ -262,7 +253,7 @@ impl TurnScheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicU64};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::Arc;
 
     #[test]
@@ -299,7 +290,7 @@ mod tests {
     #[test]
     fn generation_exhaustion_fails_closed_and_never_wraps() {
         let table = LeaseTable {
-            state: AtomicU64::new((u64::from(MAX_GENERATION - 1)) << 32),
+            state: Word::new((u64::from(MAX_GENERATION - 1)) << 32),
         };
         let last = table.try_acquire(1).unwrap();
         assert_eq!(last.generation(), MAX_GENERATION - 1);
@@ -312,7 +303,7 @@ mod tests {
     #[test]
     fn generation_exhaustion_rejects_a_forged_release() {
         let table = LeaseTable {
-            state: AtomicU64::new((u64::from(MAX_GENERATION)) << 32),
+            state: Word::new((u64::from(MAX_GENERATION)) << 32),
         };
         let forged = Lease {
             space: &table,
@@ -344,8 +335,8 @@ mod tests {
     fn lease_excludes_concurrent_carriers_on_real_threads() {
         let table = Arc::new(LeaseTable::new());
         let inside = Arc::new(AtomicBool::new(false));
-        let overlaps = Arc::new(AtomicU64::new(0));
-        let acquisitions = Arc::new(AtomicU64::new(0));
+        let overlaps = Arc::new(AtomicU32::new(0));
+        let acquisitions = Arc::new(AtomicU32::new(0));
         std::thread::scope(|scope| {
             for carrier in 1..=2u32 {
                 let table = Arc::clone(&table);
