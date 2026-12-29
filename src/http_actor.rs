@@ -291,41 +291,53 @@ pub enum Envelope {
 }
 
 pub struct Mailbox {
-    inner: Mutex<VecDeque<Envelope>>,
-    bytes: AtomicUsize,
+    inner: Mutex<MailboxState>,
     capacity: usize,
     byte_budget: usize,
+}
+#[derive(Default)]
+struct MailboxState {
+    queue: VecDeque<Envelope>,
+    bytes: usize,
+    // One ready entry or one carrier owns the wakeup until lease release.
+    scheduled: bool,
 }
 impl Mailbox {
     fn new(capacity: usize, byte_budget: usize) -> Self {
         Self {
-            inner: Mutex::new(VecDeque::new()),
-            bytes: AtomicUsize::new(0),
+            inner: Mutex::new(MailboxState::default()),
             capacity,
             byte_budget,
         }
     }
-    fn try_push(&self, env: Envelope) -> Result<(), ()> {
+    fn try_push(&self, env: Envelope) -> Result<bool, ()> {
         let cost = match &env {
             Envelope::Request { bytes, .. } => bytes.len(),
             Envelope::Completion { .. } => 16,
         };
-        if self.inner.lock().unwrap().len() >= self.capacity
-            || self.bytes.load(Ordering::Relaxed) + cost > self.byte_budget
-        {
+        let mut state = self.inner.lock().unwrap();
+        if state.queue.len() >= self.capacity || cost > self.byte_budget - state.bytes {
             return Err(());
         }
-        self.bytes.fetch_add(cost, Ordering::Relaxed);
-        self.inner.lock().unwrap().push_back(env);
-        Ok(())
+        state.queue.push_back(env);
+        state.bytes += cost;
+        let wake = !state.scheduled;
+        state.scheduled = true;
+        Ok(wake)
+    }
+    fn finish_turn(&self) -> bool {
+        let mut state = self.inner.lock().unwrap();
+        state.scheduled = !state.queue.is_empty();
+        state.scheduled
     }
     fn pop(&self) -> Option<Envelope> {
-        let env = self.inner.lock().unwrap().pop_front()?;
+        let mut state = self.inner.lock().unwrap();
+        let env = state.queue.pop_front()?;
         let cost = match &env {
             Envelope::Request { bytes, .. } => bytes.len(),
             Envelope::Completion { .. } => 16,
         };
-        self.bytes.fetch_sub(cost, Ordering::Relaxed);
+        state.bytes -= cost;
         Some(env)
     }
 }
@@ -940,12 +952,10 @@ fn reactor_loop(
                         shared.spawn(ActorKind::Isolated)
                     };
                     let bytes = serialize_request(&req);
-                    if actor
-                        .mailbox
-                        .try_push(Envelope::Request { conn_id, bytes })
-                        .is_ok()
-                    {
-                        shared.ready.push(actor.id);
+                    if let Ok(wake) = actor.mailbox.try_push(Envelope::Request { conn_id, bytes }) {
+                        if wake {
+                            shared.ready.push(actor.id);
+                        }
                     } else {
                         shared
                             .metrics
@@ -1024,16 +1034,12 @@ impl HttpServer {
                     std::thread::sleep(Duration::from_millis(shared.config.upstream_delay_ms));
                     let gen = actor.generation();
                     let value = 100 + arg;
-                    if actor
-                        .mailbox
-                        .try_push(Envelope::Completion {
-                            conn_id: 0,
-                            op_id,
-                            generation: gen,
-                            value,
-                        })
-                        .is_ok()
-                    {
+                    if let Ok(true) = actor.mailbox.try_push(Envelope::Completion {
+                        conn_id: 0,
+                        op_id,
+                        generation: gen,
+                        value,
+                    }) {
                         shared.ready.push(actor.id);
                     }
                     let _ = deadline;
@@ -1049,6 +1055,9 @@ impl HttpServer {
                         continue;
                     };
                     run_turn(&shared, &actor, carrier as u32);
+                    if actor.mailbox.finish_turn() {
+                        shared.ready.push(id);
+                    }
                 }
             }));
         }
@@ -1112,6 +1121,24 @@ mod tests {
                 .param("n"),
             Some(99)
         );
+    }
+    #[test]
+    fn mailbox_handoff_preserves_wakes_and_limits() {
+        let mb = Mailbox::new(2, 3);
+        let send = |conn_id| {
+            mb.try_push(Envelope::Request {
+                conn_id,
+                bytes: vec![0; 2],
+            })
+        };
+        assert_eq!(send(1), Ok(true));
+        assert_eq!(send(2), Err(()));
+        assert!(mb.pop().is_some());
+        assert_eq!(send(3), Ok(false));
+        assert!(mb.finish_turn());
+        assert!(mb.pop().is_some());
+        assert!(!mb.finish_turn());
+        assert_eq!(send(4), Ok(true));
     }
     #[test]
     fn mailbox_enforces_count_and_byte_budget() {
