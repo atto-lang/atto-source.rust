@@ -40,7 +40,7 @@ use crate::runtime::LeaseTable;
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -626,7 +626,7 @@ struct Shared {
     config: Config,
     guests: GuestPrograms,
     actors: Mutex<HashMap<u64, Arc<Actor>>>,
-    next_id: AtomicU64,
+    next_id: crate::runtime::word::Word,
     shared_region: Arc<SharedRegion>,
     metrics: Arc<Metrics>,
     ready: Arc<ReadyQueue>,
@@ -636,8 +636,8 @@ struct Shared {
 }
 
 impl Shared {
-    fn spawn(&self, kind: ActorKind) -> Arc<Actor> {
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+    fn spawn(&self, kind: ActorKind) -> Option<Arc<Actor>> {
+        let id = self.next_id.next_id()?;
         let shared = if kind == ActorKind::Shared {
             Some(Arc::clone(&self.shared_region))
         } else {
@@ -655,11 +655,11 @@ impl Shared {
         self.actors.lock().unwrap().insert(id, Arc::clone(&actor));
         // Caller pushes to the ready queue only after the envelope is in the
         // mailbox, so a scheduler can never run an actor with no work.
-        actor
+        Some(actor)
     }
     /// Pooled shared actor: one trusted actor reused across requests, so its
     /// bounded mailbox can genuinely saturate under overload.
-    fn spawn_pooled_shared(&self) -> Arc<Actor> {
+    fn spawn_pooled_shared(&self) -> Option<Arc<Actor>> {
         if let Some(existing) = self
             .actors
             .lock()
@@ -671,7 +671,7 @@ impl Shared {
             })
             .cloned()
         {
-            return existing;
+            return Some(existing);
         }
         self.spawn(ActorKind::Shared)
     }
@@ -691,6 +691,14 @@ impl Shared {
             .values()
             .find(|a| a.kind == kind)
             .map(|a| a.generation())
+    }
+}
+
+fn finish_turn(ready: &ReadyQueue, actor: &Actor) {
+    // This is the sole retry path, including when lease admission was busy
+    // or contended and the envelope is still in the mailbox.
+    if actor.mailbox.finish_turn() {
+        ready.push(actor.id);
     }
 }
 
@@ -749,7 +757,16 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                             actor.retire();
                         }
                         Ok(crate::GuestOutcome::Suspended(frame)) => {
-                            let op_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+                            let Some(op_id) = shared.next_id.next_id() else {
+                                shared.codec.encode(
+                                    conn_id,
+                                    503,
+                                    "operation ID space exhausted".into(),
+                                );
+                                actor.retire();
+                                let _ = actor.lease.release(lease);
+                                return;
+                            };
                             {
                                 let mut st = actor.state.lock().unwrap();
                                 st.phase = Phase::Suspended {
@@ -856,7 +873,16 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                         shared.metrics.resumed.fetch_add(1, Ordering::Relaxed);
                         let new_deadline =
                             Instant::now() + Duration::from_millis(shared.config.deadline_ms);
-                        let new_op_id = shared.next_id.fetch_add(1, Ordering::Relaxed);
+                        let Some(new_op_id) = shared.next_id.next_id() else {
+                            shared.codec.encode(
+                                stored_conn,
+                                503,
+                                "operation ID space exhausted".into(),
+                            );
+                            actor.retire();
+                            let _ = actor.lease.release(lease);
+                            return;
+                        };
                         {
                             let mut st = actor.state.lock().unwrap();
                             st.phase = Phase::Suspended {
@@ -951,6 +977,12 @@ fn reactor_loop(
                     } else {
                         shared.spawn(ActorKind::Isolated)
                     };
+                    let Some(actor) = actor else {
+                        shared
+                            .codec
+                            .encode(conn_id, 503, "actor ID space exhausted".into());
+                        continue;
+                    };
                     let bytes = serialize_request(&req);
                     if let Ok(wake) = actor.mailbox.try_push(Envelope::Request { conn_id, bytes }) {
                         if wake {
@@ -1012,7 +1044,7 @@ impl HttpServer {
             config,
             guests,
             actors: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(0),
+            next_id: crate::runtime::word::Word::new(0),
             shared_region: Arc::new(SharedRegion::new()),
             metrics: Arc::new(Metrics::default()),
             ready: Arc::new(ReadyQueue::new()),
@@ -1055,9 +1087,7 @@ impl HttpServer {
                         continue;
                     };
                     run_turn(&shared, &actor, carrier as u32);
-                    if actor.mailbox.finish_turn() {
-                        shared.ready.push(id);
-                    }
+                    finish_turn(&shared.ready, &actor);
                 }
             }));
         }
@@ -1104,6 +1134,39 @@ impl Drop for HttpServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn busy_actor_retains_one_ready_ticket_and_retries() {
+        let actor = Actor::new(
+            7,
+            ActorKind::Isolated,
+            1,
+            4,
+            1024,
+            Arc::new(AtomicUsize::new(0)),
+            None,
+        );
+        let ready = ReadyQueue::new();
+        let held = actor.lease.try_acquire(1).unwrap();
+        assert_eq!(
+            actor.mailbox.try_push(Envelope::Request {
+                conn_id: 5,
+                bytes: vec![1],
+            }),
+            Ok(true)
+        );
+        assert!(actor.lease.try_acquire(2).is_err());
+        finish_turn(&ready, &actor);
+        assert_eq!(ready.inner.lock().unwrap().as_slices().0, &[7]);
+        actor.lease.release(held).unwrap();
+        assert_eq!(ready.inner.lock().unwrap().pop_front(), Some(7));
+        let lease = actor.lease.try_acquire(2).unwrap();
+        assert_eq!(lease.generation(), 1);
+        assert!(actor.mailbox.pop().is_some());
+        actor.lease.release(lease).unwrap();
+        finish_turn(&ready, &actor);
+        assert!(ready.inner.lock().unwrap().is_empty());
+    }
+
     #[test]
     fn isolated_message_is_a_copy_not_an_alias() {
         let req = DecodedRequest {

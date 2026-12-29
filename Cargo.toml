@@ -19,3 +19,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(test)'] }
 
 [profile.release]
 overflow-checks = true
+
+[features]
+# Exercise the synchronized host fallback even on 64-bit CI runners.
+force-locked-u64 = []
