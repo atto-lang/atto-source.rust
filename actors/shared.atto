@@ -1,0 +1,3 @@
+pub fnc main(n: int, counter: int): int {
+    return n + counter;
+}

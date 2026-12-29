@@ -40,12 +40,16 @@ pub enum Rejected {
 }
 
 impl Reply {
-    pub fn limit(&self) -> usize { self.reservation.bytes }
+    pub fn limit(&self) -> usize {
+        self.reservation.bytes
+    }
 
     /// Using a boxed slice excludes uncharged spare Vec capacity.
     /// A rejected payload stays with the producer. Oversize closes this port.
     pub fn publish(self, bytes: Box<[u8]>) -> Result<(), Rejected> {
-        if bytes.len() > self.limit() { return Err(Rejected::Oversize(bytes)); }
+        if bytes.len() > self.limit() {
+            return Err(Rejected::Oversize(bytes));
+        }
         self.sender.publish(bytes).map_err(Rejected::Cancelled)
     }
 }
@@ -66,12 +70,17 @@ struct Guard<'a> {
 
 impl Drop for Guard<'_> {
     fn drop(&mut self) {
-        self.table.release(self.token).expect("private lease changed during turn");
+        self.table
+            .release(self.token)
+            .expect("private lease changed during turn");
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum Admission { Failed, Lease(LeaseError) }
+pub enum Admission {
+    Failed,
+    Lease(LeaseError),
+}
 
 pub struct Owner<'a, F> {
     inbox: &'a mut Inbox<F>,
@@ -83,7 +92,10 @@ impl<F> Space<F> {
         Self {
             lease: LeaseTable::new(),
             inbox: Context::new(kind, slots),
-            budget: Arc::new(Mutex::new(Available { slots: slots.get(), bytes })),
+            budget: Arc::new(Mutex::new(Available {
+                slots: slots.get(),
+                bytes,
+            })),
             failed: false,
         }
     }
@@ -94,21 +106,33 @@ impl<F> Space<F> {
 
     /// Acquire before mutating the inbox. A panic releases the lease but
     /// quarantines the space. The supervisor must drop and replace it.
-    pub fn run<R>(&mut self, carrier: u32, f: impl FnOnce(Owner<'_, F>) -> R)
-        -> Result<R, Admission>
-    {
-        if self.failed { return Err(Admission::Failed); }
+    pub fn run<R>(
+        &mut self,
+        carrier: u32,
+        f: impl FnOnce(Owner<'_, F>) -> R,
+    ) -> Result<R, Admission> {
+        if self.failed {
+            return Err(Admission::Failed);
+        }
         let token = self.lease.try_acquire(carrier).map_err(Admission::Lease)?;
-        let _guard = Guard { table: &self.lease, token };
+        let _guard = Guard {
+            table: &self.lease,
+            token,
+        };
         self.failed = true;
-        let result = f(Owner { inbox: &mut self.inbox, budget: &self.budget });
+        let result = f(Owner {
+            inbox: &mut self.inbox,
+            budget: &self.budget,
+        });
         self.failed = false;
         Ok(result)
     }
 }
 
 impl<F> Owner<'_, F> {
-    pub fn kind(&self) -> Kind { self.inbox.kind() }
+    pub fn kind(&self) -> Kind {
+        self.inbox.kind()
+    }
 
     /// Reserve both dimensions before dispatch. Keep the charge until both
     /// the owner and the worker have relinquished the operation.
@@ -123,13 +147,24 @@ impl<F> Owner<'_, F> {
                 true
             }
         };
-        if !admitted { return Err(frame); }
+        if !admitted {
+            return Err(frame);
+        }
         let reservation = Arc::new(Reservation {
-            budget: Arc::clone(self.budget), bytes: max_reply,
+            budget: Arc::clone(self.budget),
+            bytes: max_reply,
         });
-        let (key, sender) = self.inbox.suspend((frame, Arc::clone(&reservation)))
+        let (key, sender) = self
+            .inbox
+            .suspend((frame, Arc::clone(&reservation)))
             .map_err(|(frame, _)| frame)?;
-        Ok((key, Reply { sender, reservation }))
+        Ok((
+            key,
+            Reply {
+                sender,
+                reservation,
+            },
+        ))
     }
 
     pub fn cancel(&mut self, key: &Key) -> Option<F> {
@@ -153,22 +188,29 @@ mod tests {
         Space::new(kind, NonZeroUsize::new(2).unwrap(), 8)
     }
 
-    fn payload(n: usize) -> Box<[u8]> { vec![9; n].into_boxed_slice() }
+    fn payload(n: usize) -> Box<[u8]> {
+        vec![9; n].into_boxed_slice()
+    }
 
     #[test]
     fn byte_pressure_and_rejection_restore_exact_credit() {
         let mut s = space(Kind::Granddad);
         let full = s.available();
-        let tx = s.run(1, |mut owner| {
-            assert_eq!(owner.kind(), Kind::Granddad);
-            let (_, tx) = owner.park(1, 7).unwrap();
-            assert_eq!(owner.park(2, 2).unwrap_err(), 2);
-            assert_eq!(owner.park(3, usize::MAX).unwrap_err(), 3);
-            tx
-        }).unwrap();
+        let tx = s
+            .run(1, |mut owner| {
+                assert_eq!(owner.kind(), Kind::Granddad);
+                let (_, tx) = owner.park(1, 7).unwrap();
+                assert_eq!(owner.park(2, 2).unwrap_err(), 2);
+                assert_eq!(owner.park(3, usize::MAX).unwrap_err(), 3);
+                tx
+            })
+            .unwrap();
         assert_eq!(tx.publish(payload(8)), Err(Rejected::Oversize(payload(8))));
         assert_eq!(s.available(), Available { slots: 1, bytes: 1 });
-        assert_eq!(s.run(2, |mut o| o.poll()).unwrap(), Some(Turn::Abandoned(1)));
+        assert_eq!(
+            s.run(2, |mut o| o.poll()).unwrap(),
+            Some(Turn::Abandoned(1))
+        );
         assert_eq!(s.available(), full);
     }
 
@@ -176,14 +218,16 @@ mod tests {
     fn cancelled_workers_cannot_accumulate_unlimited_outstanding_ports() {
         let mut s = space(Kind::Actor);
         let full = s.available();
-        let (a, b) = s.run(1, |mut o| {
-            let (ka, a) = o.park(1, 0).unwrap();
-            let (kb, b) = o.park(2, 8).unwrap();
-            assert_eq!(o.cancel(&ka), Some(1));
-            assert_eq!(o.cancel(&kb), Some(2));
-            assert_eq!(o.park(3, 0).unwrap_err(), 3);
-            (a,b)
-        }).unwrap();
+        let (a, b) = s
+            .run(1, |mut o| {
+                let (ka, a) = o.park(1, 0).unwrap();
+                let (kb, b) = o.park(2, 8).unwrap();
+                assert_eq!(o.cancel(&ka), Some(1));
+                assert_eq!(o.cancel(&kb), Some(2));
+                assert_eq!(o.park(3, 0).unwrap_err(), 3);
+                (a, b)
+            })
+            .unwrap();
         assert_eq!(s.available(), Available { slots: 0, bytes: 0 });
         assert_eq!(b.publish(payload(8)), Err(Rejected::Cancelled(payload(8))));
         drop(a);
@@ -198,20 +242,30 @@ mod tests {
         let (_, live) = b.run(7, |mut o| o.park(1, 8).unwrap()).unwrap();
         assert_eq!(b.run(7, |mut o| o.cancel(&key)).unwrap(), None);
         drop(a);
-        assert!(matches!(late.publish(payload(1)), Err(Rejected::Cancelled(_))));
+        assert!(matches!(
+            late.publish(payload(1)),
+            Err(Rejected::Cancelled(_))
+        ));
         live.publish(payload(8)).unwrap();
         assert_eq!(b.available().bytes, 0);
-        assert_eq!(b.run(8, |mut o| o.poll()).unwrap(), Some(Turn::Resume(1,payload(8))));
+        assert_eq!(
+            b.run(8, |mut o| o.poll()).unwrap(),
+            Some(Turn::Resume(1, payload(8)))
+        );
         assert_eq!(b.available().bytes, 8);
     }
 
     #[test]
     fn panic_releases_lease_and_prevents_reentry() {
         let mut s = space(Kind::Actor);
-        assert_eq!(s.run(0, |_| ()), Err(Admission::Lease(LeaseError::InvalidCarrier)));
+        assert_eq!(
+            s.run(0, |_| ()),
+            Err(Admission::Lease(LeaseError::InvalidCarrier))
+        );
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = s.run(1, |_| panic!("fault"));
-        })).is_err());
+        }))
+        .is_err());
         assert_eq!(s.lease.owner(), None);
         assert_eq!(s.run(2, |_| ()), Err(Admission::Failed));
     }
@@ -229,11 +283,16 @@ mod tests {
                         assert_eq!(o.poll(), Some(Turn::Resume(42, payload(4))));
                         assert_eq!(o.cancel(&key), None);
                         assert_eq!(o.poll(), None);
-                    }).unwrap();
+                    })
+                    .unwrap();
                     assert_eq!(s.available(), full);
                     assert_eq!(s.lease.generation(), 2);
                 };
-                if threaded { thread::spawn(resume).join().unwrap(); } else { resume(); }
+                if threaded {
+                    thread::spawn(resume).join().unwrap();
+                } else {
+                    resume();
+                }
             }
         }
     }
@@ -254,10 +313,14 @@ mod tests {
             }
             let sizes = [0usize, 1, 7];
             let mut s = Space::new(Kind::Actor, NonZeroUsize::new(3).unwrap(), 8);
-            let mut ports: Vec<_> = sizes.iter().enumerate().map(|(i, &size)| {
-                let (key, tx) = s.run(1, |mut o| o.park(i, size).unwrap()).unwrap();
-                (key, Some(tx))
-            }).collect();
+            let mut ports: Vec<_> = sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &size)| {
+                    let (key, tx) = s.run(1, |mut o| o.park(i, size).unwrap()).unwrap();
+                    (key, Some(tx))
+                })
+                .collect();
             let mut cancelled = [false; 3];
             for &action in order.iter() {
                 let i = action / 2;
@@ -283,6 +346,6 @@ mod tests {
             }
             assert_eq!(s.run(1, |mut o| o.poll()).unwrap(), None);
         }
-        replay(&mut [0,1,2,3,4,5], 0);
+        replay(&mut [0, 1, 2, 3, 4, 5], 0);
     }
 }

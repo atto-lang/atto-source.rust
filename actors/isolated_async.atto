@@ -1,0 +1,5 @@
+pub fnc main(n: int): int {
+    val doubled = n * 2;
+    val u = await upstream(n);
+    return doubled + u;
+}

@@ -1,0 +1,3 @@
+pub fnc main(divisor: int): int {
+    return 1 / divisor;
+}
