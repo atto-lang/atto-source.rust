@@ -5,6 +5,7 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 mod actor_init;
 mod cfg;
+mod callable;
 pub mod context;
 pub mod header;
 pub mod http_actor;
@@ -51,6 +52,7 @@ pub enum Error {
     ConstDivisionByZero,
     UnknownName,
     DuplicateBinding,
+    Callback(&'static str),
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -58,6 +60,12 @@ enum Token<'a> {
     Word(&'a str),
     Num(&'a str),
     Punct(u8),
+    Scoped(&'a str),
+    Pipe,
+    Assign,
+    DotBang,
+    FatArrow,
+    ThinArrow,
 }
 fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
     if s.len() > MAX_SOURCE {
@@ -87,8 +95,42 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
                 i += 1;
             }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*/.,=".contains(&b[i])
-            || (matches!(b[i], b'<' | b'>') && matches!(out.first(),Some(Token::Word("define")))) {
+        } else if s[i..].starts_with("::") {
+            if out.len() >= MAX_TOKENS { return Err(Error::Limit); }
+            if b.get(i+2).is_none_or(|c| !c.is_ascii_alphabetic() && *c != b'_') {
+                out.push(Token::Punct(b'$'));
+                i += 2;
+                continue;
+            }
+            if i == 0 || b[i - 1].is_ascii_whitespace() {
+                return Err(Error::Syntax);
+            }
+            i += 2;
+            let member = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if b.get(i) == Some(&b'!') {
+                i += 1;
+            } else if b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !b";,)".contains(c)) {
+                return Err(Error::Syntax);
+            }
+            out.push(Token::Scoped(&s[member..i]));
+        } else if s[i..].starts_with("|>") || s[i..].starts_with("<-") {
+            out.push(if b[i] == b'|' { Token::Pipe } else { Token::Assign });
+            i += 2;
+        } else if s[i..].starts_with(".!") {
+            if i == 0 || b[i-1].is_ascii_whitespace() || !b.get(i+2).is_some_and(u8::is_ascii_whitespace) {
+                return Err(Error::Syntax);
+            }
+            out.push(Token::DotBang);
+            i += 2;
+        } else if b[i] == b'!' && (i == 0 || b[i-1].is_ascii_whitespace()) {
+            return Err(Error::Syntax);
+        } else if s[i..].starts_with("=>") || s[i..].starts_with("->") {
+            out.push(if b[i] == b'=' { Token::FatArrow } else { Token::ThinArrow });
+            i += 2;
+        } else if b"():{};+-*/.,=|$!@<>".contains(&b[i]) {
             out.push(Token::Punct(b[i]));
             i += 1;
         } else {
@@ -414,6 +456,9 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         tokens: lex(source)?,
         at: 0,
     };
+    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define") | Token::Punct(b'@'))) {
+        return callable::lower(p);
+    }
     for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
         p.require(t)?;
     }
@@ -422,6 +467,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
     let mut param_count = 0usize;
     if !p.take(Token::Punct(b')')) {
         loop {
+            let type_first = p.take(Token::Word("int"));
             let name = match p.tokens.get(p.at) {
                 Some(Token::Word(s)) if !reserved(s) => (*s).to_owned(),
                 _ => return Err(Error::Syntax),
@@ -430,8 +476,10 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
             if bindings.iter().any(|b| b.name == name) {
                 return Err(Error::DuplicateBinding);
             }
-            p.require(Token::Punct(b':'))?;
-            p.require(Token::Word("int"))?;
+            if !type_first {
+                p.require(Token::Punct(b':'))?;
+                p.require(Token::Word("int"))?;
+            }
             bindings.push(ConstBinding {
                 name,
                 ty: ScalarType::I64,
@@ -445,7 +493,10 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
             break;
         }
     }
-    for t in [Token::Punct(b':'), Token::Word("int"), Token::Punct(b'{')] {
+    if !p.take(Token::ThinArrow) {
+        p.require(Token::Punct(b':'))?;
+    }
+    for t in [Token::Word("int"), Token::Punct(b'{')] {
         p.require(t)?;
     }
     let mut runtime = Vec::new();
@@ -542,7 +593,7 @@ pub fn function_signature(source: &str) -> Result<FunctionSignature, Error> {
 }
 
 pub fn parse(source: &str) -> Result<Expr, Error> {
-    if source.trim_start().starts_with("define") {
+    if matches!(lex(source)?.as_slice(), [Token::Word("define"), Token::Word("actor"), ..]) {
         return actor_init::parse_worker(source, &[]);
     }
     let program = parse_hir(source)?;
@@ -565,7 +616,7 @@ pub fn parse(source: &str) -> Result<Expr, Error> {
 /// Parse a program with parameters, binding each parameter to a supplied
 /// `i64` literal in declaration order. Fails closed on arity mismatch.
 pub fn parse_args(source: &str, args: &[i64]) -> Result<Expr, Error> {
-    if source.trim_start().starts_with("define") {
+    if matches!(lex(source)?.as_slice(), [Token::Word("define"), Token::Word("actor"), ..]) {
         return actor_init::parse_worker(source, args);
     }
     let program = parse_hir(source)?;
