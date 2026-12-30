@@ -1,5 +1,17 @@
 # Experimental integer actor initialization
 
+## Backend integration
+
+The scalar compiler now fuses one nonescaping initialized worker and one reply into its SSA pipeline. Runtime argument binding, independent values and rejection cases passed locally. The Rust suite passed 103 tests on macOS. The Linux-only ELF execution test needs Linux verification. General actor scheduling remains open.
+
+Run from the checkout root.
+
+```sh
+cargo test --locked --test actor_init
+```
+
+## Initial experimental runner
+
 Generated Rust drives run_guest and exclusive leases on a serial schedule. The driver resets the counter on zero. This exercises the scalar machine only.
 
 From the repository root, run these commands with Node.js.

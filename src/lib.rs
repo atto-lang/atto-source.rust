@@ -3,6 +3,7 @@
 pub const MAX_SOURCE: usize = 4096;
 const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
+mod actor_init;
 mod cfg;
 pub mod context;
 pub mod header;
@@ -52,7 +53,7 @@ pub enum Error {
     DuplicateBinding,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 enum Token<'a> {
     Word(&'a str),
     Num(&'a str),
@@ -86,7 +87,8 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
                 i += 1;
             }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*/.,=".contains(&b[i]) {
+        } else if b"():{};+-*/.,=".contains(&b[i])
+            || (matches!(b[i], b'<' | b'>') && matches!(out.first(),Some(Token::Word("define")))) {
             out.push(Token::Punct(b[i]));
             i += 1;
         } else {
@@ -540,6 +542,9 @@ pub fn function_signature(source: &str) -> Result<FunctionSignature, Error> {
 }
 
 pub fn parse(source: &str) -> Result<Expr, Error> {
+    if source.trim_start().starts_with("define") {
+        return actor_init::parse_worker(source, &[]);
+    }
     let program = parse_hir(source)?;
     if program.param_count > 0 {
         // Unbound parameters fail closed; use parse_args to supply values.
@@ -560,6 +565,9 @@ pub fn parse(source: &str) -> Result<Expr, Error> {
 /// Parse a program with parameters, binding each parameter to a supplied
 /// `i64` literal in declaration order. Fails closed on arity mismatch.
 pub fn parse_args(source: &str, args: &[i64]) -> Result<Expr, Error> {
+    if source.trim_start().starts_with("define") {
+        return actor_init::parse_worker(source, args);
+    }
     let program = parse_hir(source)?;
     if args.len() != program.param_count {
         return Err(Error::Unsupported);

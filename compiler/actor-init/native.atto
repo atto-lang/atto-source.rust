@@ -1,0 +1,21 @@
+define actor Worker as
+  init { int seed; int step; }
+  let int count;
+  on_start(): void {
+    const data = self.take_init();
+    self.count = data.seed - data.step;
+    return;
+  }
+  receive(ActorMail<int> mail): void {
+    self.send(self.count + mail.value);
+    self.end();
+    return;
+  }
+end
+pub async routine main(): int {
+  let int n = 40 + 2;
+  const ActorRef a = spawn Worker() with { init { step = 2; seed = n + 2; } };
+  await a.get_ready();
+  a.send(0);
+  return (await a.outputs.next()).value.unwrap().value;
+}
