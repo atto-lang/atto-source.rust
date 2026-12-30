@@ -631,7 +631,7 @@ struct Shared {
     metrics: Arc<Metrics>,
     ready: Arc<ReadyQueue>,
     codec: Arc<CodecPool>,
-    upstream_tx: mpsc::Sender<(Arc<Actor>, u64, i64, Instant)>,
+    upstream_tx: mpsc::Sender<(Arc<Actor>, u64, u32, i64, Instant)>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -675,14 +675,28 @@ impl Shared {
         }
         self.spawn(ActorKind::Shared)
     }
+    fn unregister_retired(&self, actor: &Arc<Actor>) {
+        if !matches!(actor.state.lock().unwrap().phase, Phase::Retired) {
+            return;
+        }
+        let mut actors = self.actors.lock().unwrap();
+        if actors.get(&actor.id).is_some_and(|a| Arc::ptr_eq(a, actor)) {
+            actors.remove(&actor.id);
+        }
+    }
     fn restart(&self, actor: &Arc<Actor>) {
         self.metrics.restarts.fetch_add(1, Ordering::Relaxed);
-        let gen = actor.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        actor.generation.fetch_add(1, Ordering::Relaxed);
         let mut st = actor.state.lock().unwrap();
         st.phase = Phase::Ready;
         st.cancel_requested = false;
         st.arena = Some(Arena::new(Arc::clone(&self.metrics.reclaimed_arenas)));
-        let _ = gen;
+        // Only shared actors are pooled. A restarted request-local actor
+        // has no future caller once the failure response has been sent.
+        drop(st);
+        if actor.kind == ActorKind::Isolated {
+            actor.retire();
+        }
     }
     fn generation_of(&self, kind: ActorKind) -> Option<u32> {
         self.actors
@@ -744,11 +758,8 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                 }
                 "/isolated" => {
                     let n = req.param("n").unwrap_or(0);
-                    let deadline = if req.flag("cancel") {
-                        Instant::now() + Duration::from_millis(10)
-                    } else {
-                        Instant::now() + Duration::from_millis(shared.config.deadline_ms)
-                    };
+                    let deadline =
+                        Instant::now() + Duration::from_millis(shared.config.deadline_ms);
                     match shared.guests.isolated_async.suspend(&[("n", n)]) {
                         Ok(crate::GuestOutcome::Done(result)) => {
                             shared
@@ -769,6 +780,7 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                             };
                             {
                                 let mut st = actor.state.lock().unwrap();
+                                st.cancel_requested = req.flag("cancel");
                                 st.phase = Phase::Suspended {
                                     op_id,
                                     deadline,
@@ -781,10 +793,20 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                             // Async upstream op on the blocking pool; actor
                             // thread is free. The op carries the guest
                             // frame's argument, not host state.
+                            let Some(value) = 100_i64.checked_add(frame.arg) else {
+                                shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                                shared
+                                    .codec
+                                    .encode(conn_id, 500, "upstream overflow".into());
+                                actor.retire();
+                                let _ = actor.lease.release(lease);
+                                return;
+                            };
                             let _ = shared.upstream_tx.send((
                                 Arc::clone(actor),
                                 op_id,
-                                frame.arg,
+                                actor.generation(),
+                                value,
                                 deadline,
                             ));
                         }
@@ -894,10 +916,20 @@ fn run_turn(shared: &Arc<Shared>, actor: &Arc<Actor>, carrier: u32) {
                             };
                         }
                         shared.metrics.suspended.fetch_add(1, Ordering::Relaxed);
+                        let Some(value) = 100_i64.checked_add(new_frame.arg) else {
+                            shared.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                            shared
+                                .codec
+                                .encode(stored_conn, 500, "upstream overflow".into());
+                            actor.retire();
+                            let _ = actor.lease.release(lease);
+                            return;
+                        };
                         let _ = shared.upstream_tx.send((
                             Arc::clone(actor),
                             new_op_id,
-                            new_frame.arg,
+                            actor.generation(),
+                            value,
                             new_deadline,
                         ));
                     }
@@ -996,6 +1028,7 @@ fn reactor_loop(
                         shared.codec.encode(conn_id, 503, "mailbox full".into());
                         if actor.kind != ActorKind::Shared {
                             actor.retire();
+                            shared.unregister_retired(&actor);
                         }
                     }
                 }
@@ -1032,7 +1065,7 @@ impl HttpServer {
         let port = listener.local_addr()?.port();
         let (decode_tx, decode_rx) = mpsc::channel();
         let (response_tx, response_rx) = mpsc::channel();
-        let (upstream_tx, upstream_rx) = mpsc::channel::<(Arc<Actor>, u64, i64, Instant)>();
+        let (upstream_tx, upstream_rx) = mpsc::channel::<(Arc<Actor>, u64, u32, i64, Instant)>();
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let codec = Arc::new(CodecPool::new(
             config.codec_workers,
@@ -1058,14 +1091,13 @@ impl HttpServer {
             let shared = Arc::clone(&shared);
             handles.push(std::thread::spawn(move || {
                 while !shared.shutdown.load(Ordering::Relaxed) {
-                    let Ok((actor, op_id, arg, deadline)) =
+                    let Ok((actor, op_id, gen, value, deadline)) =
                         upstream_rx.recv_timeout(Duration::from_millis(10))
                     else {
                         continue;
                     };
                     std::thread::sleep(Duration::from_millis(shared.config.upstream_delay_ms));
-                    let gen = actor.generation();
-                    let value = 100 + arg;
+
                     if let Ok(true) = actor.mailbox.try_push(Envelope::Completion {
                         conn_id: 0,
                         op_id,
@@ -1087,6 +1119,7 @@ impl HttpServer {
                         continue;
                     };
                     run_turn(&shared, &actor, carrier as u32);
+                    shared.unregister_retired(&actor);
                     finish_turn(&shared.ready, &actor);
                 }
             }));
