@@ -59,6 +59,9 @@ enum Token<'a> {
     Num(&'a str),
     Punct(u8),
     Scoped(&'a str),
+    Pipe,
+    Assign,
+    DotBang,
     FatArrow,
     ThinArrow,
 }
@@ -91,6 +94,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             }
             out.push(Token::Num(&s[start..i]));
         } else if s[i..].starts_with("::") {
+            if out.len() >= MAX_TOKENS { return Err(Error::Limit); }
             if b.get(i+2).is_none_or(|c| !c.is_ascii_alphabetic() && *c != b'_') {
                 out.push(Token::Punct(b'$'));
                 i += 2;
@@ -110,6 +114,17 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
                 return Err(Error::Syntax);
             }
             out.push(Token::Scoped(&s[member..i]));
+        } else if s[i..].starts_with("|>") || s[i..].starts_with("<-") {
+            out.push(if b[i] == b'|' { Token::Pipe } else { Token::Assign });
+            i += 2;
+        } else if s[i..].starts_with(".!") {
+            if i == 0 || b[i-1].is_ascii_whitespace() || !b.get(i+2).is_some_and(u8::is_ascii_whitespace) {
+                return Err(Error::Syntax);
+            }
+            out.push(Token::DotBang);
+            i += 2;
+        } else if b[i] == b'!' && (i == 0 || b[i-1].is_ascii_whitespace()) {
+            return Err(Error::Syntax);
         } else if s[i..].starts_with("=>") || s[i..].starts_with("->") {
             out.push(if b[i] == b'=' { Token::FatArrow } else { Token::ThinArrow });
             i += 2;
@@ -439,7 +454,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         tokens: lex(source)?,
         at: 0,
     };
-    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type"))) {
+    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define"))) {
         return callable::lower(p);
     }
     for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
