@@ -17,7 +17,7 @@ enum Body<'a> {
     },
 }
 struct Contract<'a> {
-    ranges: Vec<(usize, usize)>,
+    ranges: Vec<(u64, u64)>,
     order: Vec<(usize, usize)>,
     joint: Vec<usize>,
     body: Body<'a>,
@@ -51,7 +51,7 @@ impl Contract<'_> {
                 return Err(Callback("MAX"));
             }
         }
-        if !self.joint.is_empty() && self.joint.iter().map(|&i| counts[i]).sum::<usize>() != 1 {
+        if !self.joint.is_empty() && self.joint.iter().map(|&i| counts[i]).sum::<u64>() != 1 {
             return Err(Callback("GROUP"));
         }
         if self
@@ -102,6 +102,48 @@ impl<'a> Parser<'a> {
         calls.reverse();
         Ok(Path { input, calls })
     }
+    // Keep the unbounded sentinel distinct from a finite u32::MAX even
+    // when the compiler host has 32-bit pointers.
+    fn callback_bound(&mut self) -> R<u64> {
+        match self.tokens.get(self.at) {
+            Some(Token::Num(s)) => {
+                self.at += 1;
+                Ok(u64::from(s.parse::<u32>().map_err(|_| PROFILE)?))
+            }
+            _ => Err(PROFILE),
+        }
+    }
+    fn callback_range(&mut self) -> R<(u64, u64)> {
+        let tag = self.ident()?;
+        let range = match tag {
+            "never" => (0, 0),
+            "optional" => (0, 1),
+            "once" => (1, 1),
+            "some" => (1, u64::MAX),
+            "many" => (0, u64::MAX),
+            "exactly" | "between" | "at_least" | "at_most" => {
+                self.require(P(b'('))?;
+                let n = self.callback_bound()?;
+                let pair = match tag {
+                    "at_least" => (n, u64::MAX),
+                    "at_most" => (0, n),
+                    "between" => {
+                        self.require(P(b','))?;
+                        (n, self.callback_bound()?)
+                    }
+                    _ if n > 0 => (n, n),
+                    _ => return Err(PROFILE),
+                };
+                self.require(P(b')'))?;
+                pair
+            }
+            _ => return Err(PROFILE),
+        };
+        if range.0 > range.1 {
+            return Err(PROFILE);
+        }
+        Ok(range)
+    }
     fn contract(&mut self, group: Vec<&'a str>) -> R<Contract<'a>> {
         let mut names = Vec::new();
         let mut ranges = Vec::new();
@@ -110,14 +152,7 @@ impl<'a> Parser<'a> {
             if names.len() >= 8 {
                 return Err(PROFILE);
             }
-            ranges.push(match self.ident()? {
-                "never" => (0, 0),
-                "optional" => (0, 1),
-                "once" => (1, 1),
-                "some" => (1, usize::MAX),
-                "many" => (0, usize::MAX),
-                _ => return Err(Callback("ANNOTATION")),
-            });
+            ranges.push(self.callback_range().map_err(|_| Callback("ANNOTATION"))?);
             while self.take(P(b'@')) {
                 let after = match self.ident()? {
                     "after" => true,
@@ -393,6 +428,24 @@ mod tests {
     fnc leaf(@once Fnc<int,int> work, int x): int {if x < 0 {return work(3);} return work(x);}
     fnc decrease(int a): int {return a-6;}
     pub fnc main(): int {return pass_on(decrease::ref,17);}";
+    #[test]
+    fn numeric_bounds_are_not_host_sized() {
+        let src = SRC
+            .replace("@optional", "@between(0,4294967295)")
+            .replace("@once", "@exactly(1)");
+        assert_eq!(evaluate(&parse(&src).unwrap()), Ok(11));
+        for bad in [
+            "@at_least(1)",
+            "@exactly(0)",
+            "@at_most(4294967296)",
+            "@between(2,1)",
+        ] {
+            assert_eq!(
+                compile(&src.replace("@exactly(1)", bad)).unwrap_err(),
+                Callback("ANNOTATION")
+            );
+        }
+    }
     #[test]
     fn check_all_paths_before_specialization() {
         assert_eq!(evaluate(&parse(SRC).unwrap()), Ok(11));
