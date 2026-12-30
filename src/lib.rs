@@ -466,6 +466,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
     let mut param_count = 0usize;
     if !p.take(Token::Punct(b')')) {
         loop {
+            let type_first = p.take(Token::Word("int"));
             let name = match p.tokens.get(p.at) {
                 Some(Token::Word(s)) if !reserved(s) => (*s).to_owned(),
                 _ => return Err(Error::Syntax),
@@ -474,8 +475,10 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
             if bindings.iter().any(|b| b.name == name) {
                 return Err(Error::DuplicateBinding);
             }
-            p.require(Token::Punct(b':'))?;
-            p.require(Token::Word("int"))?;
+            if !type_first {
+                p.require(Token::Punct(b':'))?;
+                p.require(Token::Word("int"))?;
+            }
             bindings.push(ConstBinding {
                 name,
                 ty: ScalarType::I64,
@@ -489,7 +492,10 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
             break;
         }
     }
-    for t in [Token::Punct(b':'), Token::Word("int"), Token::Punct(b'{')] {
+    if !p.take(Token::ThinArrow) {
+        p.require(Token::Punct(b':'))?;
+    }
+    for t in [Token::Word("int"), Token::Punct(b'{')] {
         p.require(t)?;
     }
     let mut runtime = Vec::new();
