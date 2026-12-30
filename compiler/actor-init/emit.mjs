@@ -35,7 +35,7 @@ export function emit(p) {
   }
   if (p.counter)
     lines.push(
-      'for line in std::io::stdin().lines(){let n:i64=line.unwrap().parse().unwrap();if n==0 {a0=Actor::spawn(inputs0);}else{println!("{}",a0.receive(n));}}',
+      'let mut restarts=0;for line in std::io::stdin().lines(){let n:i64=line.unwrap().parse().unwrap();if n==0 {assert!(restarts<16,"E_RESTART_LIMIT");restarts+=1;a0=Actor::spawn(inputs0);}else{println!("{}",a0.receive(n));}}',
     );
   else {
     for (const i of p.instances.keys()) lines.push('let r' + i + '=a' + i + '.receive(0);');

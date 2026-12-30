@@ -82,25 +82,28 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         W(field),
         P(b'='),
     ])?;
-    let mut projections = Vec::new();
-    let mut op = Op::Add;
-    loop {
-        p.need_tokens(&[W(data), P(b'.')])?;
-        let name = p.actor_name()?;
-        if !schema.contains(&name) {
-            return Err(Error::UnknownName);
-        }
-        projections.push((op, name));
-        if p.take(P(b';')) {
-            break;
-        }
-        op = if p.take(P(b'+')) {
-            Op::Add
+    // Restrict identifiers to schema projections, then use the ordinary
+    // expression parser for precedence, bounds and checked arithmetic.
+    let mut expression = Vec::new();
+    while !p.take(P(b';')) {
+        if p.take(W(data)) {
+            p.require(P(b'.'))?;
+            let name = p.actor_name()?;
+            if !schema.contains(&name) {
+                return Err(Error::UnknownName);
+            }
+            expression.push(W(name));
         } else {
-            p.require(P(b'-'))?;
-            Op::Sub
-        };
+            match p.tokens.get(p.at) {
+                Some(t @ (Token::Num(_) | P(b'+' | b'-' | b'*' | b'(' | b')'))) => {
+                    expression.push(t.clone());
+                    p.at += 1;
+                }
+                _ => return Err(Error::Syntax),
+            }
+        }
     }
+    expression.push(P(b';'));
     p.need_tokens(&[
         W("return"),
         P(b';'),
@@ -219,10 +222,19 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
     if slots.len() != schema.len() {
         return Err(Error::Syntax);
     }
-    let mut start = Expr::Local(slots[projections[0].1]);
-    for &(op, key) in &projections[1..] {
-        start = Expr::Binary(op, Box::new(start), Box::new(Expr::Local(slots[key])));
-    }
+    let startup_bindings: Vec<_> = slots
+        .into_iter()
+        .map(|(name, slot)| ConstBinding {
+            name: name.into(),
+            ty: ScalarType::I64,
+            value: BindingValue::Runtime(slot),
+        })
+        .collect();
+    let mut startup = Parser {
+        tokens: expression,
+        at: 0,
+    };
+    let start = startup.actor_operand(&startup_bindings)?;
     let state = values.len();
     values.push(start);
     p.need_tokens(&[

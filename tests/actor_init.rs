@@ -7,6 +7,9 @@ fn single_turn_startup() {
         .replace("main()", "main(int input)")
         .replace("40 + 2", "input + 2");
     assert_eq!(run_guest(&param, &[47]).unwrap(), GuestOutcome::Done(49));
+    let computed = param.replace("data.seed - data.step", "(data.seed - data.step) * 2 + 1");
+    assert_eq!(run_guest(&computed, &[40]).unwrap(), GuestOutcome::Done(85));
+    assert!(compile(&computed.replace("data.seed", "n")).is_err());
     for (from, to) in [
         ("step = 2;", ""),
         ("step = 2;", "seed = 1;"),
