@@ -23,3 +23,4 @@ overflow-checks = true
 [features]
 # Exercise the synchronized host fallback even on 64-bit CI runners.
 force-locked-u64 = []
+native-session-v1 = []
