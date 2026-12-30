@@ -150,3 +150,31 @@ fn overload_returns_503_from_bounded_mailbox() {
     assert!(server.metrics().overload_rejected >= 1);
     server.shutdown();
 }
+
+#[test]
+fn retired_isolated_requests_leave_the_registry() {
+    use atto_rust::http_actor::ActorKind;
+    for reject in [false, true] {
+        let mut config = Config::multi_threaded();
+        config.upstream_delay_ms = 1;
+        if reject {
+            config.mailbox_byte_budget = 1;
+        }
+        let server = HttpServer::start(config).unwrap();
+        for _ in 0..32 {
+            let status = get(server.port(), "/isolated?n=3").0;
+            assert_eq!(status, if reject { 503 } else { 200 });
+        }
+        if !reject {
+            assert_eq!(get(server.port(), "/fail").0, 500);
+            assert_eq!(get(server.port(), "/isolated?n=3&cancel=1").0, 504);
+            assert_eq!(get(server.port(), "/missing").0, 404);
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while server.generation_of(ActorKind::Isolated).is_some() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(server.generation_of(ActorKind::Isolated), None);
+        server.shutdown();
+    }
+}
