@@ -4,6 +4,7 @@ pub const MAX_SOURCE: usize = 4096;
 const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 mod cfg;
+mod callable;
 pub mod context;
 pub mod header;
 pub mod http_actor;
@@ -57,6 +58,9 @@ enum Token<'a> {
     Word(&'a str),
     Num(&'a str),
     Punct(u8),
+    Scoped(&'a str),
+    FatArrow,
+    ThinArrow,
 }
 fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
     if s.len() > MAX_SOURCE {
@@ -86,7 +90,30 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
                 i += 1;
             }
             out.push(Token::Num(&s[start..i]));
-        } else if b"():{};+-*/.,=".contains(&b[i]) {
+        } else if s[i..].starts_with("::") {
+            if b.get(i+2).is_none_or(|c| !c.is_ascii_alphabetic() && *c != b'_') {
+                out.push(Token::Punct(b'$'));
+                i += 2;
+                continue;
+            }
+            if i == 0 || b[i - 1].is_ascii_whitespace() {
+                return Err(Error::Syntax);
+            }
+            i += 2;
+            let member = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            if b.get(i) == Some(&b'!') {
+                i += 1;
+            } else if b.get(i).is_some_and(|c| !c.is_ascii_whitespace() && !b";,)".contains(c)) {
+                return Err(Error::Syntax);
+            }
+            out.push(Token::Scoped(&s[member..i]));
+        } else if s[i..].starts_with("=>") || s[i..].starts_with("->") {
+            out.push(if b[i] == b'=' { Token::FatArrow } else { Token::ThinArrow });
+            i += 2;
+        } else if b"():{};+-*/.,=|$!".contains(&b[i]) {
             out.push(Token::Punct(b[i]));
             i += 1;
         } else {
@@ -412,6 +439,9 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         tokens: lex(source)?,
         at: 0,
     };
+    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type"))) {
+        return callable::lower(p);
+    }
     for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
         p.require(t)?;
     }
