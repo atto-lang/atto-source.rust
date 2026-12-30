@@ -94,7 +94,14 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
 fn write_new(_path: &Path, _bytes: &[u8]) -> Result<(), String> {
     Err("E_UNSUPPORTED_HOST".into())
 }
+mod machine_v1;
+
 fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--machine-v1") {
+        return machine_v1::run(&args);
+    }
+
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
