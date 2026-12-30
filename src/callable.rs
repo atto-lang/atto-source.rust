@@ -409,8 +409,26 @@ impl<'a> Lower<'a> {
             x = self.binary(op, x, y)?;
         }
         while min == 0 && scoped && p.take(Token::Pipe) {
-            let next = self.target(p, true)?;
-            x = self.apply(&next, vec![x], None)?;
+            // A named stage with explicit arguments inserts the already
+            // evaluated pipeline result before those arguments. A bare
+            // stage retains the expected unary type for overload resolution.
+            let explicit = p.tokens.get(p.at + 1) == Some(&P(b'('));
+            let next = self.target(p, !explicit)?;
+            let mut inputs = vec![x];
+            if explicit {
+                if self.factory(&next) || next.curry || self.defs[next.def].forward {
+                    return Err(Error::Unsupported);
+                }
+                p.require(P(b'('))?;
+                for i in 1..next.open() {
+                    if i > 1 {
+                        p.require(P(b','))?;
+                    }
+                    inputs.push(self.expr(p, 0, d + 1, false)?);
+                }
+                p.require(P(b')'))?;
+            }
+            x = self.apply(&next, inputs, None)?;
         }
         Ok(x)
     }
@@ -796,5 +814,19 @@ mod tests {
         assert_eq!(run(src), 11);
         assert_eq!(run(&src.replace("compose", "and_then")), 12);
         assert!(parse(&src.replace("(inc::do 4)", "inc::do inc::call 3")).is_err());
+    }
+
+    #[test]
+    fn pipeline_input_precedes_explicit_operands() {
+        let src = format!("{HEAD}return f::do 26, 5 |> sub(4);}}");
+        assert_eq!(run(&src), 17);
+        assert_eq!(run(&src.replace("sub(4)", "f(sub(6,2))")), 17);
+        for bad in ["sub", "sub()", "sub(1,2)", "sub(4,)"] {
+            assert!(compile(&src.replace("sub(4)", bad)).is_err());
+        }
+        let trap = src
+            .replace("26, 5", "1/0, 5")
+            .replace("sub(4)", "sub(9223372036854775807+1)");
+        assert_eq!(evaluate(&parse(&trap).unwrap()), Err(Error::DivisionByZero));
     }
 }
