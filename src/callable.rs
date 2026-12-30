@@ -1,6 +1,7 @@
 //! Closed integer calls, unary callbacks, lambdas and local receivers. Every operand gets a
 //! runtime slot before substitution, including unused and repeated inputs.
 use super::*;
+mod forwarding;
 use Token::{Punct as P, Scoped as S, Word as W};
 
 impl<'a> Parser<'a> {
@@ -589,7 +590,27 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 }
+fn empty<'a>() -> Lower<'a> {
+    Lower {
+        defs: vec![],
+        classes: Map::new(),
+        objects: vec![],
+        receivers: Map::new(),
+        refs: Map::new(),
+        values: Map::new(),
+        out: HirProgram {
+            bindings: vec![],
+            runtime: vec![],
+            result: scalar(HirKind::Literal(0)),
+            param_count: 0,
+        },
+    }
+}
+
 pub(super) fn lower(mut p: Parser<'_>) -> R<HirProgram> {
+    if p.tokens.contains(&P(b'@')) {
+        return forwarding::lower(p);
+    }
     let alias = if p.take(W("type")) {
         let a = p.ident()?;
         p.sequence([
@@ -606,20 +627,7 @@ pub(super) fn lower(mut p: Parser<'_>) -> R<HirProgram> {
     } else {
         None
     };
-    let mut l = Lower {
-        defs: vec![],
-        classes: Map::new(),
-        objects: vec![],
-        receivers: Map::new(),
-        refs: Map::new(),
-        values: Map::new(),
-        out: HirProgram {
-            bindings: vec![],
-            runtime: vec![],
-            result: scalar(HirKind::Literal(0)),
-            param_count: 0,
-        },
-    };
+    let mut l = empty();
     let mut used: Vec<_> = alias.into_iter().collect();
     loop {
         if p.take(W("fnc")) {

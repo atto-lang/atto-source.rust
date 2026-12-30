@@ -51,6 +51,7 @@ pub enum Error {
     ConstDivisionByZero,
     UnknownName,
     DuplicateBinding,
+    Callback(&'static str),
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,7 +129,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
         } else if s[i..].starts_with("=>") || s[i..].starts_with("->") {
             out.push(if b[i] == b'=' { Token::FatArrow } else { Token::ThinArrow });
             i += 2;
-        } else if b"():{};+-*/.,=|$!".contains(&b[i]) {
+        } else if b"():{};+-*/.,=|$!@<>".contains(&b[i]) {
             out.push(Token::Punct(b[i]));
             i += 1;
         } else {
@@ -454,7 +455,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
         tokens: lex(source)?,
         at: 0,
     };
-    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define"))) {
+    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define") | Token::Punct(b'@'))) {
         return callable::lower(p);
     }
     for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
