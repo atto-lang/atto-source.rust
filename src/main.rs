@@ -3,8 +3,16 @@ use std::io::{Read, Write};
 use std::path::Path;
 use std::{fs, process::ExitCode};
 
+#[cfg(all(feature = "native-session-v1", target_os = "linux", target_arch = "x86_64"))]
+mod native_session;
+
 fn run() -> Result<(), String> {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(all(feature = "native-session-v1", target_os = "linux", target_arch = "x86_64"))]
+    if a.first().is_some_and(|s| s == "--native-session-v1") {
+        let asm = native_session::emit(&a)?;
+        return std::io::stdout().lock().write_all(asm.as_bytes()).map_err(|e|e.to_string());
+    }
     if a.len() == 1 && a[0] == "--version" {
         println!("attoc-rust {} (NOT_CERTIFIED)", env!("CARGO_PKG_VERSION"));
         return Ok(());
