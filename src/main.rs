@@ -63,6 +63,7 @@ fn run() -> Result<(), String> {
     })
     .map_err(|e| match e {
         atto_rust::Error::Callback(reason) => format!("E_CALLBACK_{reason}"),
+        atto_rust::Error::Module(code) => code.into(),
         atto_rust::Error::ConstOverflow => "E_CONST_OVERFLOW".into(),
         atto_rust::Error::ConstDivisionByZero => "E_CONST_DIVISION_BY_ZERO".into(),
         atto_rust::Error::UnknownName => "E_UNKNOWN_NAME".into(),

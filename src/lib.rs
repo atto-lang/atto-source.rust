@@ -5,6 +5,7 @@ const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
 mod cfg;
 mod callable;
+mod module_names;
 pub mod context;
 pub mod header;
 pub mod http_actor;
@@ -52,6 +53,8 @@ pub enum Error {
     UnknownName,
     DuplicateBinding,
     Callback(&'static str),
+    /// A module error; the text is its diagnostic code.
+    Module(&'static str),
 }
 
 #[derive(Debug, PartialEq)]
@@ -67,6 +70,10 @@ enum Token<'a> {
     ThinArrow,
 }
 fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
+    lex_starts(s).map(|(tokens, _)| tokens)
+}
+/// The tokens and the byte offset where each one starts.
+fn lex_starts(s: &str) -> Result<(Vec<Token<'_>>, Vec<usize>), Error> {
     if s.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
@@ -75,6 +82,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
     }
     let b = s.as_bytes();
     let mut out = Vec::new();
+    let mut starts = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
@@ -82,6 +90,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             continue;
         }
         let start = i;
+        starts.push(start);
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             i += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -139,7 +148,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             return Err(Error::Limit);
         }
     }
-    Ok(out)
+    Ok((out, starts))
 }
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
@@ -450,7 +459,30 @@ fn erase_hir(e: &HirExpr, bindings: &[ConstBinding]) -> Result<Expr, Error> {
     })
 }
 
+/// Turns the members of file-local modules into plain functions.
+fn flatten_modules(source: &str) -> Result<String, Error> {
+    use module_names::Piece;
+    let (tokens, starts) = lex_starts(source)?;
+    let pieces: Vec<_> = tokens.iter().map(|t| match t {
+        Token::Word(word) => Piece::Word(word),
+        Token::Punct(value) => Piece::Punct(*value),
+        Token::Scoped(_) => Piece::Selector,
+        _ => Piece::Other,
+    }).collect();
+    let mut out = String::new();
+    let mut kept = 0;
+    for edit in module_names::flatten(&pieces, reserved).map_err(Error::Module)? {
+        out.push_str(&source[kept..starts[edit.tokens.start]]);
+        out.push_str(edit.name.as_deref().unwrap_or(" "));
+        // Every edit ends in a word or in one punctuation byte.
+        let last = edit.tokens.end - 1;
+        kept = starts[last] + match pieces[last] { Piece::Word(word) => word.len(), _ => 1 };
+    }
+    out.push_str(&source[kept..]);
+    Ok(out)
+}
 fn parse_hir(source: &str) -> Result<HirProgram, Error> {
+    let source = &flatten_modules(source)?;
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
