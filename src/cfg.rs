@@ -1,6 +1,6 @@
 //! Bounded forward-only CFG admission, including two-edge typed phi nodes.
 //! No loops; native lowering is limited to bounded scalar DAGs.
-use super::{emit_checked, patch_forward32, Error, Expr, Op, Predicate, Ssa, MAX_TOKENS};
+use super::{emit_checked, patch_forward32, Error, Expr, Op, Order, Predicate, Ssa, MAX_TOKENS};
 const MAX_BLOCKS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,7 @@ enum Value {
     Literal(i64),
     Boolean(bool),
     Arithmetic(Op, usize, usize),
-    Equal(usize, usize),
+    Compare(Order, usize, usize),
     Phi {
         ty: Ty,
         edges: [(usize, usize); 2],
@@ -144,10 +144,10 @@ fn verify(blocks: &[Block]) -> Result<(), Error> {
                 }
                 Value::Int | Value::Literal(_) => Ty::I64,
                 Value::Bool | Value::Boolean(_) => Ty::Bool,
-                Value::Checked(a, b) | Value::Arithmetic(_, a, b) | Value::Equal(a, b) => {
+                Value::Checked(a, b) | Value::Arithmetic(_, a, b) | Value::Compare(_, a, b) => {
                     check(&sites, a, position, Ty::I64)?;
                     check(&sites, b, position, Ty::I64)?;
-                    if matches!(d.value, Value::Equal(..)) {
+                    if matches!(d.value, Value::Compare(..)) {
                         Ty::Bool
                     } else {
                         Ty::I64
@@ -257,7 +257,7 @@ mod tests {
         b[2].defs[0].id = 2;
         assert!(verify(&b).is_err());
         b[2].defs[0].id = 3;
-        b[0].defs[1].value = Value::Equal(0, 0);
+        b[0].defs[1].value = Value::Compare(Order::Equal, 0, 0);
         assert!(verify(&b).is_ok());
         b[0].defs[0].value = Value::Checked(0, 0);
         assert!(verify(&b).is_err());
@@ -410,10 +410,10 @@ impl Builder {
             Expr::Select(c, y, n) => {
                 let condition = match c {
                     Predicate::Bool(v) => self.def(Value::Boolean(*v))?,
-                    Predicate::Equal(a, b) => {
+                    Predicate::Compare(order, a, b) => {
                         let a = self.expr(a, locals)?;
                         let b = self.expr(b, locals)?;
-                        self.def(Value::Equal(a, b))?
+                        self.def(Value::Compare(*order, a, b))?
                     }
                 };
                 let origin = self.current;
@@ -539,11 +539,17 @@ pub(super) fn emit_program(
                     emit_checked(&op, code, faults, zero)?;
                     code.push(0x58);
                 }
-                Value::Equal(a, b) => {
+                Value::Compare(order, a, b) => {
                     slot(code, a, false)?;
                     code.push(0x50);
                     slot(code, b, false)?;
-                    code.extend([0x59, 0x48, 0x39, 0xc1, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0]);
+                    // pop rcx; cmp rcx, rax; sete/setl/setg al; movzx eax, al
+                    let set = match order {
+                        Order::Equal => 0x94,
+                        Order::Less => 0x9c,
+                        Order::Greater => 0x9f,
+                    };
+                    code.extend([0x59, 0x48, 0x39, 0xc1, 0x0f, set, 0xc0, 0x0f, 0xb6, 0xc0]);
                 }
                 Value::Phi { .. } => continue, // already populated on incoming edge
                 _ => return Err(Error::Syntax),
@@ -654,7 +660,9 @@ mod independent_cfg {
                     Value::Arithmetic(op, a, b) => {
                         Data::Int(apply(op, int(&slots, a)?, int(&slots, b)?)?)
                     }
-                    Value::Equal(a, b) => Data::Bool(int(&slots, a)? == int(&slots, b)?),
+                    Value::Compare(order, a, b) => {
+                        Data::Bool(order.holds(int(&slots, a)?, int(&slots, b)?))
+                    },
                     Value::Phi { edges, .. } => {
                         let p = predecessor.ok_or(Error::Syntax)?;
                         let (_, id) = edges

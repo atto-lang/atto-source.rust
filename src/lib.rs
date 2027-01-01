@@ -6,6 +6,8 @@ const MAX_DEPTH: usize = 32;
 mod cfg;
 mod callable;
 mod module_names;
+pub mod select_arms;
+mod select_arms_v1;
 pub mod context;
 pub mod header;
 pub mod http_actor;
@@ -38,7 +40,23 @@ pub enum Expr {
 #[derive(Debug)]
 pub enum Predicate {
     Bool(bool),
-    Equal(Box<Expr>, Box<Expr>),
+    Compare(Order, Box<Expr>, Box<Expr>),
+}
+/// Signed 64-bit comparisons: `eq`, `<` and `>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Equal,
+    Less,
+    Greater,
+}
+impl Order {
+    fn holds(self, a: i64, b: i64) -> bool {
+        match self {
+            Order::Equal => a == b,
+            Order::Less => a < b,
+            Order::Greater => a > b,
+        }
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -195,9 +213,17 @@ impl<'a> Parser<'a> {
                 Predicate::Bool(false)
             } else {
                 let a = self.expr(depth + 1)?;
-                self.require(Token::Word("eq"))?;
+                let order = if self.take(Token::Word("eq")) {
+                    Order::Equal
+                } else if self.take(Token::Punct(b'<')) {
+                    Order::Less
+                } else if self.take(Token::Punct(b'>')) {
+                    Order::Greater
+                } else {
+                    return Err(Error::Syntax);
+                };
                 let b = self.expr(depth + 1)?;
-                Predicate::Equal(Box::new(a), Box::new(b))
+                Predicate::Compare(order, Box::new(a), Box::new(b))
             };
             self.require(Token::Word("then"))?;
             let yes = self.expr(depth + 1)?;
@@ -333,7 +359,7 @@ enum HirKind {
 #[derive(Debug)]
 enum HirPredicate {
     Bool(bool),
-    Equal(Box<HirExpr>, Box<HirExpr>),
+    Compare(Order, Box<HirExpr>, Box<HirExpr>),
 }
 #[derive(Debug)]
 struct ConstBinding {
@@ -375,7 +401,8 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
         Expr::Select(condition, yes, no) => {
             let condition = match condition {
                 Predicate::Bool(v) => HirPredicate::Bool(*v),
-                Predicate::Equal(a, b) => HirPredicate::Equal(
+                Predicate::Compare(order, a, b) => HirPredicate::Compare(
+                    *order,
                     Box::new(resolve(a, bindings, in_const)?),
                     Box::new(resolve(b, bindings, in_const)?),
                 ),
@@ -439,7 +466,8 @@ fn erase_hir(e: &HirExpr, bindings: &[ConstBinding]) -> Result<Expr, Error> {
         HirKind::Select(condition, yes, no) => {
             let condition = match condition {
                 HirPredicate::Bool(v) => Predicate::Bool(*v),
-                HirPredicate::Equal(a, b) => Predicate::Equal(
+                HirPredicate::Compare(order, a, b) => Predicate::Compare(
+                    *order,
                     Box::new(erase_hir(a, bindings)?),
                     Box::new(erase_hir(b, bindings)?),
                 ),
@@ -714,9 +742,10 @@ fn evaluate_local(
         Expr::Select(c, yes, no) => {
             let flag = match c {
                 Predicate::Bool(v) => *v,
-                Predicate::Equal(a, b) => {
-                    evaluate_local(a, locals, upstream)? == evaluate_local(b, locals, upstream)?
-                }
+                Predicate::Compare(order, a, b) => order.holds(
+                    evaluate_local(a, locals, upstream)?,
+                    evaluate_local(b, locals, upstream)?,
+                ),
             };
             evaluate_local(if flag { yes } else { no }, locals, upstream)
         }
