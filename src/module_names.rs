@@ -90,6 +90,15 @@ impl<'a> Source<'_, 'a> {
     }
 }
 
+/// The keyword table of atto-spec chapter 16. None of them names a module.
+const KEYWORDS: &str = "abstract actor arr as async await block break catch cb class conforms const continue \
+    contract cpu def default defer define do done elif else elseif end eq extends false fi \
+    finally fnc for from generator gpu if ifnot impl implements import interface is isoactor \
+    let loop match matches module mut namespace nb neq new nlex null obj of over panic \
+    private pub quantum raise readch recover return routine rt select self shared spawn \
+    static struct super suspends switch then throw trait trap true try type typeof types \
+    unless untrusted val void while writech yield";
+
 pub(crate) fn flatten(pieces: &[Piece], reserved: impl Fn(&str) -> bool) -> R<Vec<Edit>> {
     let t = Source(pieces);
     if !(0..pieces.len()).any(|at| t.header(at).is_some()) {
@@ -117,7 +126,7 @@ pub(crate) fn flatten(pieces: &[Piece], reserved: impl Fn(&str) -> bool) -> R<Ve
         if count > MAX_COMPONENTS || modules.len() == MAX_MODULES {
             return Err("E_SOURCE_LIMIT");
         }
-        if name.split('.').any(|part| reserved(part) || matches!(part, "as" | "end" | "module")) {
+        if name.split('.').any(|part| reserved(part) || KEYWORDS.split_whitespace().any(|word| word == part)) {
             return Err("E_RESERVED");
         }
         if modules.contains_key(&name) {
