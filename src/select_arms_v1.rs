@@ -88,17 +88,16 @@ fn lex(source: &str) -> R<Vec<Token>> {
             continue;
         }
         let from = i;
-        let kind;
-        if c.is_ascii_alphabetic() || c == b'_' {
+        let kind = if c.is_ascii_alphabetic() || c == b'_' {
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
                 i += 1;
             }
-            kind = Kind::Word;
+            Kind::Word
         } else if c.is_ascii_digit() {
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'_') {
                 i += 1;
             }
-            kind = Kind::Int;
+            Kind::Int
         } else {
             let pair = if i + 1 < b.len() { &b[i..i + 2] } else { &b[i..i + 1] };
             let wide: [&[u8]; 10] =
@@ -110,8 +109,8 @@ fn lex(source: &str) -> R<Vec<Token>> {
             } else {
                 return Err(error("SYNTAX", "unsupported character", line, col));
             }
-            kind = Kind::Sym;
-        }
+            Kind::Sym
+        };
         let (kind, text) = match &source[from..i] {
             "and" => (Kind::Sym, "&&"),
             "or" => (Kind::Sym, "||"),
@@ -483,31 +482,33 @@ impl Compiler {
             let at = self.at;
             let name = self.name()?;
             self.need(")")?;
-            if let Some(s) = &self.scope {
-                if let Some(i) = s.inputs.iter().position(|x| x.name == name) {
-                    if s.partial && !s.proven.contains(&i) {
-                        return Ok(Expr::Selected(i));
-                    }
-                }
-            }
-            return self.fail_at(at, "UNPROVEN", "selected() needs an unresolved binding of this arm");
+            return match self.binding(&name) {
+                Some((i, _, false)) => Ok(Expr::Selected(i)),
+                _ => self.fail_at(at, "UNPROVEN", "selected() needs an unresolved binding of this arm"),
+            };
         }
         let at = self.at;
         let name = self.name()?;
-        if let Some(s) = &self.scope {
-            if let Some(i) = s.inputs.iter().position(|x| x.name == name) {
-                if s.partial && !s.proven.contains(&i) {
-                    let message = format!("{name} may be absent, guard it with selected({name})");
-                    return self.fail_at(at, "UNPROVEN", &message);
-                }
-                return Ok(Expr::Input(i, s.inputs[i].ty));
+        match self.binding(&name) {
+            Some((i, ty, true)) => return Ok(Expr::Input(i, ty)),
+            Some(_) => {
+                let message = format!("{name} may be absent, guard it with selected({name})");
+                return self.fail_at(at, "UNPROVEN", &message);
             }
+            None => {}
         }
         match self.slots.get(&name) {
             Some(Slot::Value(id, t)) => Ok(Expr::Local(*id, *t)),
             Some(_) => self.fail_at(at, "TYPE", &format!("{name} is not an int or bool value")),
             None => self.fail_at(at, "SCOPE", &format!("unknown name {name}")),
         }
+    }
+    // An input of the current arm: its position, its type and whether it is
+    // known to hold a value.
+    fn binding(&self, name: &str) -> Option<(usize, Ty, bool)> {
+        let s = self.scope.as_ref()?;
+        let i = s.inputs.iter().position(|x| x.name == name)?;
+        Some((i, s.inputs[i].ty, !s.partial || s.proven.contains(&i)))
     }
     fn condition(&mut self) -> R<Expr> {
         let from = self.at;
