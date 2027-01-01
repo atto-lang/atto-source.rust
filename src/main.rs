@@ -18,8 +18,11 @@ fn run() -> Result<(), String> {
         return Ok(());
     }
     if a.len() == 1 && a[0] == "--help" {
-        println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT | attoc-rust compile --optimize FILE -o OUTPUT | attoc-rust --emit-header=atto FILE | attoc-rust --emit-header=c FILE | attoc-rust --emit-abi FILE");
+        println!("attoc-rust --check FILE | attoc-rust compile FILE -o OUTPUT | attoc-rust compile --optimize FILE -o OUTPUT | attoc-rust --emit-header=atto FILE | attoc-rust --emit-header=c FILE | attoc-rust --emit-abi FILE | attoc-rust --select-arms-v1 --check FILE | attoc-rust --select-arms-v1 compile FILE -o OUTPUT");
         return Ok(());
+    }
+    if a.first().is_some_and(|s| s == "--select-arms-v1") {
+        return select_arms(&a[1..]);
     }
     if a.len() == 2
         && (a[0] == "--emit-header=atto" || a[0] == "--emit-header=c" || a[0] == "--emit-abi")
@@ -74,6 +77,26 @@ fn run() -> Result<(), String> {
         write_new(Path::new(output), &artifact)?;
     }
     Ok(())
+}
+fn select_arms(a: &[std::ffi::OsString]) -> Result<(), String> {
+    let (input, output) = if a.len() == 2 && a[0] == "--check" {
+        (&a[1], None)
+    } else if a.len() == 4 && a[0] == "compile" && a[2] == "-o" {
+        (&a[1], Some(&a[3]))
+    } else {
+        return Err("E_USAGE".into());
+    };
+    let mut source = String::new();
+    fs::File::open(input)
+        .map_err(|e| e.to_string())?
+        .take((atto_rust::select_arms::MAX_SELECT_SOURCE + 1) as u64)
+        .read_to_string(&mut source)
+        .map_err(|e| e.to_string())?;
+    let artifact = atto_rust::select_arms::compile(&source)?;
+    match output {
+        Some(output) => write_new(Path::new(output), &artifact),
+        None => Ok(()),
+    }
 }
 #[cfg(unix)]
 fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
