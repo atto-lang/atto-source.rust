@@ -6,6 +6,9 @@ const MAX_DEPTH: usize = 32;
 mod actor_init;
 mod cfg;
 mod callable;
+mod module_names;
+pub mod select_arms;
+mod select_arms_v1;
 pub mod context;
 pub mod header;
 pub mod http_actor;
@@ -38,7 +41,23 @@ pub enum Expr {
 #[derive(Debug)]
 pub enum Predicate {
     Bool(bool),
-    Equal(Box<Expr>, Box<Expr>),
+    Compare(Order, Box<Expr>, Box<Expr>),
+}
+/// Signed 64-bit comparisons: `eq`, `<` and `>`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Order {
+    Equal,
+    Less,
+    Greater,
+}
+impl Order {
+    fn holds(self, a: i64, b: i64) -> bool {
+        match self {
+            Order::Equal => a == b,
+            Order::Less => a < b,
+            Order::Greater => a > b,
+        }
+    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum Error {
@@ -53,6 +72,8 @@ pub enum Error {
     UnknownName,
     DuplicateBinding,
     Callback(&'static str),
+    /// A module error; the text is its diagnostic code.
+    Module(&'static str),
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -68,6 +89,10 @@ enum Token<'a> {
     ThinArrow,
 }
 fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
+    lex_starts(s).map(|(tokens, _)| tokens)
+}
+/// The tokens and the byte offset where each one starts.
+fn lex_starts(s: &str) -> Result<(Vec<Token<'_>>, Vec<usize>), Error> {
     if s.len() > MAX_SOURCE {
         return Err(Error::Limit);
     }
@@ -76,6 +101,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
     }
     let b = s.as_bytes();
     let mut out = Vec::new();
+    let mut starts = Vec::new();
     let mut i = 0;
     while i < b.len() {
         if b[i].is_ascii_whitespace() {
@@ -83,6 +109,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             continue;
         }
         let start = i;
+        starts.push(start);
         if b[i].is_ascii_alphabetic() || b[i] == b'_' {
             i += 1;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -140,7 +167,7 @@ fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
             return Err(Error::Limit);
         }
     }
-    Ok(out)
+    Ok((out, starts))
 }
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
@@ -187,9 +214,17 @@ impl<'a> Parser<'a> {
                 Predicate::Bool(false)
             } else {
                 let a = self.expr(depth + 1)?;
-                self.require(Token::Word("eq"))?;
+                let order = if self.take(Token::Word("eq")) {
+                    Order::Equal
+                } else if self.take(Token::Punct(b'<')) {
+                    Order::Less
+                } else if self.take(Token::Punct(b'>')) {
+                    Order::Greater
+                } else {
+                    return Err(Error::Syntax);
+                };
                 let b = self.expr(depth + 1)?;
-                Predicate::Equal(Box::new(a), Box::new(b))
+                Predicate::Compare(order, Box::new(a), Box::new(b))
             };
             self.require(Token::Word("then"))?;
             let yes = self.expr(depth + 1)?;
@@ -325,7 +360,7 @@ enum HirKind {
 #[derive(Debug)]
 enum HirPredicate {
     Bool(bool),
-    Equal(Box<HirExpr>, Box<HirExpr>),
+    Compare(Order, Box<HirExpr>, Box<HirExpr>),
 }
 #[derive(Debug)]
 struct ConstBinding {
@@ -367,7 +402,8 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
         Expr::Select(condition, yes, no) => {
             let condition = match condition {
                 Predicate::Bool(v) => HirPredicate::Bool(*v),
-                Predicate::Equal(a, b) => HirPredicate::Equal(
+                Predicate::Compare(order, a, b) => HirPredicate::Compare(
+                    *order,
                     Box::new(resolve(a, bindings, in_const)?),
                     Box::new(resolve(b, bindings, in_const)?),
                 ),
@@ -431,7 +467,8 @@ fn erase_hir(e: &HirExpr, bindings: &[ConstBinding]) -> Result<Expr, Error> {
         HirKind::Select(condition, yes, no) => {
             let condition = match condition {
                 HirPredicate::Bool(v) => Predicate::Bool(*v),
-                HirPredicate::Equal(a, b) => Predicate::Equal(
+                HirPredicate::Compare(order, a, b) => Predicate::Compare(
+                    *order,
                     Box::new(erase_hir(a, bindings)?),
                     Box::new(erase_hir(b, bindings)?),
                 ),
@@ -451,7 +488,30 @@ fn erase_hir(e: &HirExpr, bindings: &[ConstBinding]) -> Result<Expr, Error> {
     })
 }
 
+/// Turns the members of file-local modules into plain functions.
+fn flatten_modules(source: &str) -> Result<String, Error> {
+    use module_names::Piece;
+    let (tokens, starts) = lex_starts(source)?;
+    let pieces: Vec<_> = tokens.iter().map(|t| match t {
+        Token::Word(word) => Piece::Word(word),
+        Token::Punct(value) => Piece::Punct(*value),
+        Token::Scoped(_) => Piece::Selector,
+        _ => Piece::Other,
+    }).collect();
+    let mut out = String::new();
+    let mut kept = 0;
+    for edit in module_names::flatten(&pieces, reserved).map_err(Error::Module)? {
+        out.push_str(&source[kept..starts[edit.tokens.start]]);
+        out.push_str(edit.name.as_deref().unwrap_or(" "));
+        // Every edit ends in a word or in one punctuation byte.
+        let last = edit.tokens.end - 1;
+        kept = starts[last] + match pieces[last] { Piece::Word(word) => word.len(), _ => 1 };
+    }
+    out.push_str(&source[kept..]);
+    Ok(out)
+}
 fn parse_hir(source: &str) -> Result<HirProgram, Error> {
+    let source = &flatten_modules(source)?;
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
@@ -689,9 +749,10 @@ fn evaluate_local(
         Expr::Select(c, yes, no) => {
             let flag = match c {
                 Predicate::Bool(v) => *v,
-                Predicate::Equal(a, b) => {
-                    evaluate_local(a, locals, upstream)? == evaluate_local(b, locals, upstream)?
-                }
+                Predicate::Compare(order, a, b) => order.holds(
+                    evaluate_local(a, locals, upstream)?,
+                    evaluate_local(b, locals, upstream)?,
+                ),
             };
             evaluate_local(if flag { yes } else { no }, locals, upstream)
         }

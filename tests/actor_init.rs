@@ -10,15 +10,29 @@ fn single_turn_startup() {
     let computed = param.replace("data.seed - data.step", "(data.seed - data.step) * 2 + 1");
     assert_eq!(run_guest(&computed, &[40]).unwrap(), GuestOutcome::Done(85));
     assert!(compile(&computed.replace("data.seed", "n")).is_err());
+    let changed = SOURCE.replace("a.send(0)", "a.send(n)");
+    assert_eq!(run_guest(&changed, &[]).unwrap(), GuestOutcome::Done(51));
     for (from, to) in [
         ("step = 2;", ""),
         ("step = 2;", "seed = 1;"),
         ("data.seed", "data.unknown"),
         ("const data", "let data"),
         ("n + 2", "true"),
-        ("self.count =", "val x = self.take_init(); self.count ="),
+        (
+            "self.handle_state(critical-write",
+            "val x = self.take_init(); self.handle_state(critical-write",
+        ),
+        (
+            "self.handle_state(critical-read |s| -> s.count)",
+            "self.count",
+        ),
+        ("critical-write", "critical-read"),
+        ("s.count =", "other.count ="),
+        ("set n <-", "n ="),
+        ("state { let int count; }", "let int count;"),
     ] {
-        assert!(compile(&SOURCE.replace(from, to)).is_err());
+        assert!(SOURCE.contains(from));
+        assert!(compile(&SOURCE.replace(from, to)).is_err(), "{from}");
     }
 }
 

@@ -23,6 +23,28 @@ impl<'a> Parser<'a> {
         Ok(())
     }
 
+    fn field_loan(&mut self, mode: &'a str, bound: &str, field: &'a str) -> Result<(), Error> {
+        self.need_tokens(&[
+            W("self"),
+            P(b'.'),
+            W("handle_state"),
+            P(b'('),
+            W("critical"),
+            P(b'-'),
+            W(mode),
+            P(b'|'),
+        ])?;
+        let loan = self.actor_name()?;
+        if loan == bound || loan == field {
+            return Err(Error::DuplicateBinding);
+        }
+        self.need_tokens(&[P(b'|'), Token::ThinArrow])?;
+        if mode == "write" {
+            self.require(P(b'{'))?;
+        }
+        self.need_tokens(&[W(loan), P(b'.'), W(field)])
+    }
+
     fn actor_operand(&mut self, bindings: &[ConstBinding]) -> Result<Expr, Error> {
         let e = self.expr(0)?;
         self.require(P(b';'))?;
@@ -48,16 +70,20 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         if schema.contains(&name) {
             return Err(Error::DuplicateBinding);
         }
+        if schema.len() == 256 {
+            return Err(Error::Limit);
+        }
         schema.push(name);
         p.require(P(b';'))?;
     }
     if schema.is_empty() {
         return Err(Error::Syntax);
     }
-    p.need_tokens(&[W("let"), W("int")])?;
+    p.need_tokens(&[W("state"), P(b'{'), W("let"), W("int")])?;
     let field = p.actor_name()?;
     p.need_tokens(&[
         P(b';'),
+        P(b'}'),
         W("on_start"),
         P(b'('),
         P(b')'),
@@ -77,11 +103,9 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         P(b'('),
         P(b')'),
         P(b';'),
-        W("self"),
-        P(b'.'),
-        W(field),
-        P(b'='),
     ])?;
+    p.field_loan("write", data, field)?;
+    p.require(P(b'='))?;
     // Restrict identifiers to schema projections, then use the ordinary
     // expression parser for precedence, bounds and checked arithmetic.
     let mut expression = Vec::new();
@@ -104,6 +128,7 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         }
     }
     expression.push(P(b';'));
+    p.need_tokens(&[P(b'}'), P(b')'), P(b';')])?;
     p.need_tokens(&[
         W("return"),
         P(b';'),
@@ -120,14 +145,10 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         W("void"),
         P(b'{'),
     ])?;
+    p.need_tokens(&[W("self"), P(b'.'), W("send"), P(b'(')])?;
+    p.field_loan("read", "mail", field)?;
     p.need_tokens(&[
-        W("self"),
-        P(b'.'),
-        W("send"),
-        P(b'('),
-        W("self"),
-        P(b'.'),
-        W(field),
+        P(b')'),
         P(b'+'),
         W("mail"),
         P(b'.'),
@@ -237,9 +258,24 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
     let start = startup.actor_operand(&startup_bindings)?;
     let state = values.len();
     values.push(start);
+    p.need_tokens(&[P(b'}'), P(b';')])?;
+    // A set after spawn rebinds the caller local to a new SSA slot.
+    // Neither the startup projections nor actor state alias this slot.
+    while p.take(W("set")) {
+        let name = p.actor_name()?;
+        let index = bindings
+            .iter()
+            .position(|v| v.name == name)
+            .ok_or(Error::UnknownName)?;
+        if index < args.len() {
+            return Err(Error::Unsupported);
+        }
+        p.require(Token::Assign)?;
+        let next = p.actor_operand(&bindings)?;
+        bindings[index].value = BindingValue::Runtime(values.len());
+        values.push(next);
+    }
     p.need_tokens(&[
-        P(b'}'),
-        P(b';'),
         W("await"),
         W(child),
         P(b'.'),
@@ -253,6 +289,7 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         P(b'('),
     ])?;
     let mail = resolve(&p.expr(0)?, &bindings, false)?;
+    let mail_slot = values.len();
     values.push(erase_hir(&mail, &bindings)?);
     p.need_tokens(&[
         P(b')'),
@@ -287,7 +324,7 @@ pub(super) fn parse_worker(source: &str, args: &[i64]) -> Result<Expr, Error> {
         Box::new(Expr::Binary(
             Op::Add,
             Box::new(Expr::Local(state)),
-            Box::new(Expr::Local(state + 1)),
+            Box::new(Expr::Local(mail_slot)),
         )),
     ))
 }
