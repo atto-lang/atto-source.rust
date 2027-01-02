@@ -1,26 +1,25 @@
 import { startup } from './frontend.mjs';
 
-// This engine currently provides scalar guest state machines and exclusive
-// space leases. Generate a closed serial mailbox schedule around those APIs.
+// Emit checked operations over validated slots. The serial host owns inputs,
+// checkpoint, generation and queue across replacement.
 export function emit(p) {
   if (p.isolated) throw Error('E_UNSUPPORTED: isoactor scheduling');
   const expr = startup(
     p,
-    (k) => '(' + 'x' + k + ')',
-    (op, a, b) => a + ' ' + op + ' ' + b,
+    (k) => 'data[' + k + ']',
+    (op, a, b) => a + (op === '+' ? '.checked_add(' : '.checked_sub(') + b + ')?',
   );
-  const params = p.fields.map((_, i) => 'x' + i + ': int').join(', ');
   const lines = [
-    'use atto_rust::{GuestOutcome,run_guest,runtime::LeaseTable};',
-    'fn guest(src:&str, args:&[i64])->i64{match run_guest(src,args).unwrap(){GuestOutcome::Done(n)=>n,_=>panic!("unexpected suspension")}}',
-    'struct Actor { lease: LeaseTable, state:i64 }',
-    'impl Actor { fn spawn(data:[i64;' + p.fields.length + '])->Self {',
-    p.guard ? 'assert_ne!(data[' + p.guard.slot + '],' + p.guard.excluded + 'i64,"E_INIT_FAILURE");' : '',
-    'let state=guest("pub fnc main(' + params + '): int { return ' + expr + '; }",&data);',
-    'Self{lease:LeaseTable::new(),state} }',
-    'fn receive(&mut self,n:i64)->i64{let token=self.lease.try_acquire(1).unwrap();',
-    'self.state=guest("pub fnc main(total: int, delta: int): int { return total + delta; }",&[self.state,n]);',
-    'self.lease.release(token).unwrap(); self.state } }',
+    'use atto_rust::runtime::startup::{Event,Worker};',
+    'fn init(data:&[i64])->Option<i64>{',
+    p.guard ? 'if data[' + p.guard.slot + ']==' + p.guard.excluded + 'i64{return None;}' : '',
+    'Some(' + expr + ')}',
+    'fn receive(state:&mut i64,n:i64)->Option<i64>{',
+    p.counter ? 'if n==0 { *state=state.checked_div(n)?; }' : '',
+    '*state=state.checked_add(n)?; Some(*state)}',
+    'fn turn(actor:&mut Worker,n:i64)->Option<i64>{',
+    'actor.send(n).unwrap();match actor.step(actor.generation()).expect("E_RESTART_LIMIT").unwrap(){',
+    'Event::Reply(n)=>Some(n),Event::Restarted(_)=>None}}',
     'fn main(){',
   ];
   for (const [i, { args }] of p.instances.entries()) {
@@ -29,16 +28,13 @@ export function emit(p) {
       values[a.slot] = a.value + 'i64';
       if (a.trace) lines.push('print!("' + a.value + '");');
     }
-    lines.push(
-      'let inputs' + i + '=[' + values.join(',') + '];let mut a' + i + '=Actor::spawn(inputs' + i + ');',
-    );
+    lines.push('let mut a' + i + '=Worker::spawn(&[' + values.join(',') + '],init,receive,' +
+      (p.counter ? 16 : 0) + ',64,4096).expect("E_INIT_FAILURE");');
   }
   if (p.counter)
-    lines.push(
-      'let mut restarts=0;for line in std::io::stdin().lines(){let n:i64=line.unwrap().parse().unwrap();if n==0 {assert!(restarts<16,"E_RESTART_LIMIT");restarts+=1;a0=Actor::spawn(inputs0);}else{println!("{}",a0.receive(n));}}',
-    );
+    lines.push('for line in std::io::stdin().lines(){if let Some(n)=turn(&mut a0,line.unwrap().parse().unwrap()){println!("{}",n);}}');
   else {
-    for (const i of p.instances.keys()) lines.push('let r' + i + '=a' + i + '.receive(0);');
+    for (const i of p.instances.keys()) lines.push('let r' + i + '=turn(&mut a' + i + ',0).unwrap();');
     for (const w of p.writes)
       lines.push('print!("{}",' + (typeof w === 'string' ? JSON.stringify(w) : 'r' + w) + ');');
   }

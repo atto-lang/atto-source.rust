@@ -7,7 +7,7 @@ export function lower(source) {
   if (typeof source !== 'string' || source.length > 65536) fail('E_LIMIT', 'source');
   const tokens = [];
   const lex =
-    /\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[a-zA-Z_]\w*|[0-9]+|"[A-Za-z0-9 |_-]*"|==|!=|[\[\],{}();.:=+\-<>/]/gy;
+    /\s+|\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|[a-zA-Z_]\w*|[0-9]+|"[A-Za-z0-9 |_-]*"|->|[|]|==|!=|[\[\],{}();.:=+\-<>/]/gy;
   for (let p = 0; p < source.length;) {
     const t = lex.exec(source)?.[0];
     if (!t) fail('E_SYNTAX', 'invalid token at ' + p);
@@ -54,9 +54,16 @@ export function lower(source) {
     need(';');
   }
   if (!fields.size) fail('E_INIT_SCHEMA', 'empty schema');
-  need('let int');
+  need('state { let int');
   const state = id();
-  need(';');
+  need('; }');
+  function stateGuard(mode, shadow) {
+    need('self . handle_state ( critical - ' + mode + ' |', 'E_SEALED');
+    const loan = id();
+    if (loan === shadow) fail('E_DUPLICATE', loan);
+    need('| ->');
+    return loan + ' . ' + state;
+  }
   if (tokens.filter((t, j) => t === 'take_init' && tokens[j + 1] === '(').length !== 1)
     fail('E_INIT_TAKE', 'expected one take');
   need('on_start ( ) : void {', 'E_INIT_TAKE');
@@ -77,7 +84,7 @@ export function lower(source) {
     guard = { slot, excluded: number() };
     need('; do');
   }
-  need('self . ' + state + ' =');
+  need('{ ' + stateGuard('write', binding) + ' =');
   const expression = [];
   let op = '+';
   do {
@@ -86,6 +93,7 @@ export function lower(source) {
     op = tokens[i];
   } while (eat('+') || eat('-'));
   need(';');
+  need('} ) ;');
   if (conditional) need('fi');
   need('return ; } receive ( ActorMail <');
   const counter = eat('int');
@@ -93,13 +101,15 @@ export function lower(source) {
   need('>');
   const mail = id();
   need(') : void {');
-  const field = 'self . ' + state;
+
   if (counter) {
-    // Admit the explicit faulting counter operation only as a whole.
-    need('if ' + mail + ' . value == 0 ; do ' + field + ' = ' + field + ' / ' + mail + ' . value ; fi');
-    need(field + ' = ' + field + ' + ' + mail + ' . value ;');
+    const field = stateGuard('write', mail);
+    need('{');
+    need('if ' + mail + ' . value == 0 ; do ' + field + ' = Integer . div_trunc ( ' + field + ' , ' + mail + ' . value ) ; fi');
+    need(field + ' = ' + field + ' + ' + mail + ' . value ; } ) ;');
   }
-  need('self . send ( ' + field + ' ) ;');
+  need('self . send (');
+  need(stateGuard('read', mail) + ' ) ) ;');
   if (!counter) need('self . end ( ) ;');
   need('return ; } end');
   const schema = { actor, isolated, fields: [...fields.keys()], expression, guard, counter };
@@ -135,9 +145,10 @@ export function lower(source) {
       declare(name);
       need('=');
       locals.set(name, scalar());
-    } else if (locals.has(tokens[i])) {
-      const name = tokens[i++];
-      need('=');
+    } else if (eat('set')) {
+      const name = id();
+      if (!locals.has(name)) fail('E_INIT_TYPE', name);
+      need('< -');
       locals.set(name, scalar());
     } else {
       if (!eat('val')) need('const');

@@ -50,3 +50,47 @@ fn execute_native_startup() {
     assert!(output.status.success());
     assert_eq!(output.stdout, 42i64.to_le_bytes());
 }
+
+#[test]
+fn supervised_mailbox_restores_committed_state() {
+    use atto_rust::runtime::startup::{Event::*, Failure::*, Worker};
+    let start = |data: &[i64]| data[0].checked_add(data[1]);
+    let receive = |state: &mut i64, n: i64| {
+        if n == 0 {
+            *state = 777;
+            return None;
+        }
+        *state = state.checked_add(n)?;
+        Some(*state)
+    };
+    let mut caller = [38, 2];
+    let mut w = Worker::spawn(&caller, start, receive, 1, 4, 56).unwrap();
+    caller[0] = 99;
+    let mut sibling = Worker::spawn(&caller, start, receive, 0, 2, 40).unwrap();
+    assert_eq!(w.reserved_bytes(), 56);
+    assert!(matches!(
+        Worker::spawn(&[i64::MAX, 1], start, receive, 1, 2, 40),
+        Err(Startup)
+    ));
+    assert!(matches!(
+        Worker::spawn(&caller, start, receive, 1, 4, 55),
+        Err(Limit)
+    ));
+    for n in [4, 0, 2, 3] {
+        w.send(n).unwrap();
+    }
+    assert_eq!(w.send(4), Err(Full));
+    assert_eq!(w.step(1), Ok(Some(Reply(44))));
+    assert_eq!(w.step(1), Ok(Some(Restarted(2))));
+    assert_eq!(w.step(1), Err(Stale));
+    w.send(1).unwrap();
+    for n in [46, 49, 50] {
+        assert_eq!(w.step(2), Ok(Some(Reply(n))));
+    }
+    sibling.send(-1).unwrap();
+    assert_eq!(sibling.step(1), Ok(Some(Reply(100))));
+    w.send(0).unwrap();
+    assert_eq!(w.step(2), Err(Exhausted));
+    assert_eq!(w.reserved_bytes(), 0);
+    assert_eq!(w.send(1), Err(Retired));
+}
