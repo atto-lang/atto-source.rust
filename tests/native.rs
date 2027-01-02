@@ -21,11 +21,42 @@ fn run_guest(path: &std::path::Path) -> std::process::Output {
 }
 
 const SHARED_IDENTITY_IMPORT: &str = "import fnc identity from core.identity;";
+const SHARED_PROBE_IMPORT: &str = "import module PerfIds from core.perf_ids;";
+const SHARED_IDENTITY_VALUES: [i64; 5] = [i64::MIN, -42, 0, 42, i64::MAX];
+const SHARED_PROBE_CASES: [(&str, i64); 5] = [
+    ("PerfIds.future_waiter_notify()", 26),
+    ("PerfIds.map_set()", 27),
+    ("PerfIds.map_get_optional()", 28),
+    ("PerfIds.map_delete()", 29),
+    ("PerfIds.future_waiter_notify()+PerfIds.map_set()+PerfIds.map_get_optional()+PerfIds.map_delete()-68", 42),
+];
+
+#[test]
+fn pinned_probe_module_has_the_expected_import_contract() {
+    let canonical = include_str!("../library/core/perf_ids.atto");
+    for (expression, value) in SHARED_PROBE_CASES {
+        let guest = format!("// imported from common source\n{SHARED_PROBE_IMPORT} {}", source(expression));
+        let staged = format!("{canonical} {}", source(expression));
+        assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(value));
+        assert_eq!(compile(&guest).unwrap(), compile(&staged).unwrap());
+        assert!(atto_rust::compile_optimized(&guest).is_ok());
+    }
+    for rejected in [
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return map_set();}",
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return PerfIds.actor_user_mail_queue();}",
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return PerfIds.map_set(1);}",
+        "import module PerfIds from actor.perf_ids; pub fnc main():int{return 42;}",
+        "import module PerfIds from core.perf_ids; define module PerfIds as pub fnc map_set():int{return 0;} end pub fnc main():int{return PerfIds.map_set();}",
+    ] {
+        assert!(compile(rejected).is_err(), "{rejected}");
+        assert!(atto_rust::compile_optimized(rejected).is_err(), "{rejected}");
+    }
+}
 
 #[test]
 fn pinned_identity_has_the_expected_import_contract() {
     let canonical = include_str!("../library/core/identity.atto");
-    for value in [i64::MIN, -42, 0, 42, i64::MAX] {
+    for value in SHARED_IDENTITY_VALUES {
         let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
         let staged = format!("{canonical} {}", source(&format!("identity({value})")));
         assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(value));
@@ -49,13 +80,20 @@ fn pinned_identity_has_the_expected_import_contract() {
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
-fn pinned_identity_executes_in_both_codegen_tiers() {
+fn pinned_core_units_execute_in_both_codegen_tiers() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let dir = std::env::temp_dir().join(format!("atto-rust-pinned-core-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     let mut count = 0;
-    for value in [i64::MIN, -42, 0, 42, i64::MAX] {
+    let identities = SHARED_IDENTITY_VALUES.into_iter().map(|value| {
         let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
+        (guest, value)
+    });
+    let probes = SHARED_PROBE_CASES.into_iter().map(|(expression, value)| {
+        let guest = format!("{SHARED_PROBE_IMPORT} {}", source(expression));
+        (guest, value)
+    });
+    for (guest, value) in identities.chain(probes) {
         for compile_guest in [compile, atto_rust::compile_optimized] {
             let path = dir.join(format!("guest-{count}"));
             fs::write(&path, compile_guest(&guest).unwrap()).unwrap();
@@ -67,8 +105,8 @@ fn pinned_identity_executes_in_both_codegen_tiers() {
         }
     }
     fs::remove_dir_all(dir).unwrap();
-    assert_eq!(count, 10);
-    println!("NATIVE_SHARED_CORE_IDENTITY_PASS {count}");
+    assert_eq!(count, 20);
+    println!("NATIVE_SHARED_CORE_PASS {count}");
 }
 
 #[test]

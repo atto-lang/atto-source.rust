@@ -151,12 +151,14 @@ Portable library code for every Atto compiler is maintained once in
 The target is that 50–80% of each compiler's `core`, `alloc` and `std` code comes from there
 ([plan](https://github.com/atto-lang/atto-common-source/blob/main/docs/STDLIB_SHARING_PLAN_V1.md)).
 
-The scalar bootstrap pins `core.identity` and admits the explicit import
-`import fnc identity from core.identity;` before a closed scalar main. The
-compiler links the canonical function body into its existing callable lowering.
-The native tests check the result in both code generation tiers, including
-signed integer boundaries. Additional imports, allocator providers and hosted
-standard library providers are pending qualification.
+The scalar bootstrap pins `core.identity` and `core.perf_ids`. It admits one
+explicit import before a closed scalar main: `import fnc identity from core.identity;`
+or `import module PerfIds from core.perf_ids;`. The compiler links the canonical
+function or module into its existing callable lowering. Native tests exercise
+both code generation tiers, including signed integer boundaries and the four
+general core probe IDs. Actor-only probe IDs remain outside these imports.
+Additional imports, allocator providers and hosted standard library providers
+are pending qualification.
 
 Use the shared source workflow for additions:
 
