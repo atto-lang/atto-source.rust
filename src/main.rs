@@ -83,6 +83,7 @@ fn run() -> Result<(), String> {
         atto_rust::Error::Module(code) => code.into(),
         atto_rust::Error::ConstOverflow => "E_CONST_OVERFLOW".into(),
         atto_rust::Error::ConstDivisionByZero => "E_CONST_DIVISION_BY_ZERO".into(),
+        atto_rust::Error::ConstShiftRange => "E_CONST_SHIFT_RANGE".into(),
         atto_rust::Error::UnknownName => "E_UNKNOWN_NAME".into(),
         atto_rust::Error::DuplicateBinding => "E_DUPLICATE_BINDING".into(),
         other => format!("E_{other:?}").to_uppercase(),

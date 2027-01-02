@@ -498,6 +498,7 @@ pub(super) fn emit_program(
     code: &mut Vec<u8>,
     faults: &mut Vec<usize>,
     zero: &mut Vec<usize>,
+    shift: &mut Vec<usize>,
 ) -> Result<(), Error> {
     let blocks = Builder::new().program(e)?;
     verify(&blocks)?;
@@ -536,7 +537,7 @@ pub(super) fn emit_program(
                     code.push(0x50);
                     slot(code, b, false)?;
                     code.push(0x50);
-                    emit_checked(&op, code, faults, zero)?;
+                    emit_checked(&op, code, faults, zero, shift)?;
                     code.push(0x58);
                 }
                 Value::Compare(order, a, b) => {
@@ -637,10 +638,14 @@ mod independent_cfg {
             Op::Div => Operation::Div,
             Op::Rem => Operation::Rem,
             Op::Mod => Operation::Mod,
+            Op::BitAnd => Operation::BitAnd,
+            Op::ShiftLeft => Operation::ShiftLeft,
+            Op::ShiftRight => Operation::ShiftRight,
         };
         checked(op, a, b).map_err(|f| match f {
             Fault::Overflow => Error::Overflow,
             Fault::DivisionByZero => Error::DivisionByZero,
+            Fault::ShiftRange => Error::ShiftRange,
         })
     }
     // Interpret actual verified CFG values, not emitted bytes. Phi reads

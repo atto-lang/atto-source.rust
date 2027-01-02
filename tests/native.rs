@@ -20,6 +20,283 @@ fn run_guest(path: &std::path::Path) -> std::process::Output {
     panic!("guest {} remained busy (ETXTBSY)", path.display());
 }
 
+const SHARED_IDENTITY_IMPORT: &str = "import fnc identity from core.identity;";
+const SHARED_PROBE_IMPORT: &str = "import module PerfIds from core.perf_ids;";
+const SHARED_IDENTITY_VALUES: [i64; 5] = [i64::MIN, -42, 0, 42, i64::MAX];
+const SHARED_PROBE_CASES: [(&str, i64); 5] = [
+    ("PerfIds.future_waiter_notify()", 26),
+    ("PerfIds.map_set()", 27),
+    ("PerfIds.map_get_optional()", 28),
+    ("PerfIds.map_delete()", 29),
+    ("PerfIds.future_waiter_notify()+PerfIds.map_set()+PerfIds.map_get_optional()+PerfIds.map_delete()-68", 42),
+];
+
+#[test]
+fn pinned_probe_module_has_the_expected_import_contract() {
+    let canonical = include_str!("../library/core/perf_ids.atto");
+    for (expression, value) in SHARED_PROBE_CASES {
+        let guest = format!("// imported from common source\n{SHARED_PROBE_IMPORT} {}", source(expression));
+        let staged = format!("{canonical} {}", source(expression));
+        assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(value));
+        assert_eq!(compile(&guest).unwrap(), compile(&staged).unwrap());
+        assert!(atto_rust::compile_optimized(&guest).is_ok());
+    }
+    for rejected in [
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return map_set();}",
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return PerfIds.actor_user_mail_queue();}",
+        "import module PerfIds from core.perf_ids; pub fnc main():int{return PerfIds.map_set(1);}",
+        "import module PerfIds from actor.perf_ids; pub fnc main():int{return 42;}",
+        "import module PerfIds from core.perf_ids; define module PerfIds as pub fnc map_set():int{return 0;} end pub fnc main():int{return PerfIds.map_set();}",
+    ] {
+        assert!(compile(rejected).is_err(), "{rejected}");
+        assert!(atto_rust::compile_optimized(rejected).is_err(), "{rejected}");
+    }
+}
+
+#[test]
+fn pinned_identity_has_the_expected_import_contract() {
+    let canonical = include_str!("../library/core/identity.atto");
+    for value in SHARED_IDENTITY_VALUES {
+        let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
+        let staged = format!("{canonical} {}", source(&format!("identity({value})")));
+        assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(value));
+        assert_eq!(compile(&guest).unwrap(), compile(&staged).unwrap());
+        assert!(atto_rust::compile_optimized(&guest).is_ok());
+    }
+    for rejected in [
+        "import fnc identity from alloc.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from std.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from core.unknown; pub fnc main():int{return 42;}",
+        "import fnc identity from core.identity; import fnc identity from core.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from core.identity; fnc identity(int a,int b):int{return a+b;} pub fnc main():int{return identity(42);}",
+        "import fnc identity from core.identity; pub fnc main():int{const identity=1; return identity;}",
+        "import fnc identity from core.identity; pub fnc main():int{return identity(1,2);}",
+        "pub fnc main():int{return identity(42);}",
+    ] {
+        assert!(compile(rejected).is_err(), "{rejected}");
+        assert!(atto_rust::compile_optimized(rejected).is_err(), "{rejected}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn pinned_core_units_execute_in_both_codegen_tiers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("atto-rust-pinned-core-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut count = 0;
+    let identities = SHARED_IDENTITY_VALUES.into_iter().map(|value| {
+        let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
+        (guest, value)
+    });
+    let probes = SHARED_PROBE_CASES.into_iter().map(|(expression, value)| {
+        let guest = format!("{SHARED_PROBE_IMPORT} {}", source(expression));
+        (guest, value)
+    });
+    for (guest, value) in identities.chain(probes) {
+        for compile_guest in [compile, atto_rust::compile_optimized] {
+            let path = dir.join(format!("guest-{count}"));
+            fs::write(&path, compile_guest(&guest).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = run_guest(&path);
+            assert!(output.status.success(), "{guest}");
+            assert_eq!(output.stdout, value.to_le_bytes());
+            count += 1;
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 20);
+    println!("NATIVE_SHARED_CORE_PASS {count}");
+}
+
+const SHARED_ENDIAN_IMPORT: &str = "import ns u32_endian as bytes from core.u32_endian;";
+
+fn endian_cases() -> Vec<(String, i64)> {
+    // The common guest's 500 LCG steps, plus its fixed checks and signed edges.
+    let mut values = vec![
+        i64::MIN,
+        i64::MAX,
+        -1,
+        0,
+        1,
+        255,
+        256,
+        0x12345678,
+        0x80000000,
+        0xffffffff,
+        1 << 32,
+    ];
+    let mut random = 1u64;
+    for _ in 0..500 {
+        random = (random * 1103515245 + 12345) & 0xffffffff;
+        values.push(random as i64);
+    }
+    let mut cases = Vec::new();
+    let mut packs = vec![
+        [120, 86, 52, 18],
+        [18, 52, 86, 120],
+        [255, 255, 255, 255],
+        [255, 0, 0, 0],
+        [0, 0, 0, 128],
+        [256, 257, 258, 259],
+        [-1, -1, -1, -1],
+        [i64::MIN, i64::MAX, -256, 1 << 32],
+    ];
+    for value in values {
+        let mut bytes = [0; 4];
+        for (lane, name) in ["u32_low8", "u32_lane1", "u32_lane2", "u32_lane3"]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = ((value as u64 >> (8 * lane)) & 255) as i64;
+            bytes[lane] = expected;
+            cases.push((format!("bytes.{name}({value})"), expected));
+        }
+        packs.push(bytes);
+    }
+    for args in packs {
+        let [a, b, c, d] = args;
+        let little = (a & 255) + 256 * (b & 255) + 65536 * (c & 255) + 16777216 * (d & 255);
+        let big = 16777216 * (a & 255) + 65536 * (b & 255) + 256 * (c & 255) + (d & 255);
+        cases.push((format!("bytes.u32_pack_le({a},{b},{c},{d})"), little));
+        cases.push((format!("bytes.u32_pack_be({a},{b},{c},{d})"), big));
+    }
+    cases
+}
+
+#[test]
+fn pinned_endian_namespace_has_the_expected_import_contract() {
+    let canonical = include_str!("../library/core/u32_endian.atto");
+    let cases = endian_cases();
+    assert_eq!(cases.len(), 3082);
+    // A sample across all six exports proves the actual imported bytes yield
+    // the same artifact as the canonical source in its explicit namespace.
+    for (expression, value) in cases.iter().step_by(257) {
+        let guest = format!("{SHARED_ENDIAN_IMPORT} {}", source(expression));
+        let staged = format!(
+            "define module bytes as\n{canonical}\nend\n{}",
+            source(expression)
+        );
+        assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(*value));
+        assert_eq!(compile(&guest).unwrap(), compile(&staged).unwrap());
+        assert_eq!(
+            atto_rust::compile_optimized(&guest).unwrap(),
+            atto_rust::compile_optimized(&staged).unwrap()
+        );
+    }
+    let direct = "import namespace u32_endian from core.u32_endian; pub fnc main():int{return u32_endian.u32_low8(42);}";
+    assert_eq!(evaluate(&parse(direct).unwrap()), Ok(42));
+    for rejected in [
+        "import ns u32_endian as bytes from core.u32_endian; pub fnc main():int{return u32_low8(42);}",
+        "import ns u32_endian as bytes from core.u32_endian; pub fnc main():int{return bytes.u32_lane4(42);}",
+        "import ns u32_endian as bytes from core.u32_endian; pub fnc main():int{return bytes.u32_pack_le(1,2,3);}",
+        "import ns u32_endian as bytes from core.u32_endian; pub fnc main():int{const bytes=1;return bytes.u32_low8(42);}",
+        "import ns u32_endian as bytes from core.u32_endian; define module bytes as pub fnc u32_low8(int x):int{return 42;} end pub fnc main():int{return bytes.u32_low8(0);}",
+        "import ns u32_endian as main from core.u32_endian; pub fnc main():int{return 42;}",
+        "import ns u32_endian from alloc.u32_endian; pub fnc main():int{return 42;}",
+        "import fnc u32_endian from core.u32_endian; pub fnc main():int{return 42;}",
+    ] {
+        assert!(compile(rejected).is_err(), "{rejected}");
+        assert!(atto_rust::compile_optimized(rejected).is_err(), "{rejected}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn pinned_endian_vectors_execute_in_both_codegen_tiers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("atto-rust-pinned-endian-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut count = 0;
+    for (expression, expected) in endian_cases() {
+        let guest = format!("{SHARED_ENDIAN_IMPORT} {}", source(&expression));
+        for compile_guest in [compile, atto_rust::compile_optimized] {
+            let path = dir.join(format!("guest-{count}"));
+            fs::write(&path, compile_guest(&guest).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = run_guest(&path);
+            assert_eq!(output.status.code(), Some(0), "{guest}");
+            assert_eq!(output.stdout, expected.to_le_bytes(), "{guest}");
+            count += 1;
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 6164);
+    println!("NATIVE_SHARED_ENDIAN_PASS {count}");
+}
+
+const BITWISE_CASES: [(&str, i64, i32); 16] = [
+    ("1+2 <<< 3", 24, 0),
+    ("255 & 1 <<< 8", 0, 0),
+    ("1 <<< 63", i64::MIN, 0),
+    ("-1 >>> 1", i64::MAX, 0),
+    ("-1 >>> 0", -1, 0),
+    ("9223372036854775807 <<< 1", -2, 0),
+    ("-9223372036854775808 <<< 1", 0, 0),
+    ("if (255 & 1) eq 1 then 42 else 0 fi", 42, 0),
+    ("if false then 1 <<< 64 else 42 fi", 42, 0),
+    ("if true then 1 <<< 64 else 42 fi", 0, 75),
+    ("1 <<< 64", 0, 75),
+    ("1 >>> -1", 0, 75),
+    ("1 >>> 9223372036854775807", 0, 75),
+    ("1 <<< (1 / 0)", 0, 71),
+    ("(1 <<< 64) + (1/0)", 0, 75),
+    ("(1/0) + (1 <<< 64)", 0, 71),
+];
+
+#[test]
+fn bitwise_checked_range_and_precedence() {
+    for (expression, value, status) in BITWISE_CASES {
+        let guest = source(expression);
+        let expected = match status {
+            0 => Ok(value),
+            75 => Err(Error::ShiftRange),
+            71 => Err(Error::DivisionByZero),
+            _ => unreachable!(),
+        };
+        assert_eq!(evaluate(&parse(&guest).unwrap()), expected, "{guest}");
+        assert!(compile(&guest).is_ok());
+        assert!(atto_rust::compile_optimized(&guest).is_ok());
+    }
+    for invalid in ["1 << 2", "1 >> 2", "if 255 & 1 eq 1 then 42 else 0 fi"] {
+        assert!(compile(&source(invalid)).is_err(), "{invalid}");
+    }
+    let invalid_const = "pub fnc main():int{const int x=1 <<< 64;return 42;}";
+    assert_eq!(compile(invalid_const), Err(Error::ConstShiftRange));
+    assert_eq!(
+        atto_rust::compile_optimized(invalid_const),
+        Err(Error::ConstShiftRange)
+    );
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn bitwise_native_faults_and_values_in_both_codegen_tiers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("atto-rust-bitwise-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut count = 0;
+    for (expression, value, status) in BITWISE_CASES {
+        let guest = source(expression);
+        for compile_guest in [compile, atto_rust::compile_optimized] {
+            let path = dir.join(format!("guest-{count}"));
+            fs::write(&path, compile_guest(&guest).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = run_guest(&path);
+            assert_eq!(output.status.code(), Some(status), "{guest}");
+            if status == 0 {
+                assert_eq!(output.stdout, value.to_le_bytes(), "{guest}");
+            } else {
+                assert!(output.stdout.is_empty(), "{guest}");
+            }
+            count += 1;
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 32);
+    println!("NATIVE_BITWISE_PASS {count}");
+}
+
 #[test]
 fn rejected_before_artifact() {
     for s in [
@@ -356,6 +633,9 @@ fn nested_checked_arithmetic_against_independent_oracle() {
             Operation::Div => format!("({a}) / ({b})"),
             Operation::Rem => format!("Integer.rem({a}, {b})"),
             Operation::Mod => format!("Integer.mod({a}, {b})"),
+            Operation::BitAnd => format!("({a}) & ({b})"),
+            Operation::ShiftLeft => format!("({a}) <<< ({b})"),
+            Operation::ShiftRight => format!("({a}) >>> ({b})"),
         }
     }
     let dir = std::env::temp_dir().join(format!("atto-rust-nested-{}", std::process::id()));
@@ -403,6 +683,7 @@ fn nested_checked_arithmetic_against_independent_oracle() {
                     let expected_eval = expected.map_err(|f| match f {
                         Fault::Overflow => Error::Overflow,
                         Fault::DivisionByZero => Error::DivisionByZero,
+                        Fault::ShiftRange => Error::ShiftRange,
                     });
                     assert_eq!(evaluate(&parse(&src).unwrap()), expected_eval, "{src}");
                     let artifact = compile(&src).unwrap();

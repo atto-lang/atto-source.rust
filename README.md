@@ -137,7 +137,7 @@ target/release/attoc-rust compile tests/fixtures/scalar.atto -o guest
 ./guest | od -An -td8
 ```
 
-The guest writes one little-endian signed-i64 value to stdout; overflow exits with provisional status 70 and division by zero with provisional status 71. Unsupported constructs fail before artifact emission. This is a trusted fixture ABI, not a canonical runtime or sandbox.
+The guest writes one little-endian signed-i64 value to stdout. Overflow exits with provisional status 70, division by zero with status 71, and an invalid shift distance with status 75. Unsupported constructs fail before artifact emission. This is a trusted fixture ABI, not a canonical runtime or sandbox.
 
 See [roadmap](docs/roadmap.md), [AOT and concurrency contract](docs/AOT_AND_CONCURRENCY_SAFETY.md), [CI evidence policy](docs/CI_EVIDENCE_POLICY.md) and [evidence ledger](docs/EVIDENCE.md). The compiler-native indexing protocol is [atto-index-facts-v1](https://github.com/atto-lang/atto-index.rs/blob/main/docs/FACTS_V1.md); producer integration is planned, not implemented.
 
@@ -151,7 +151,22 @@ Portable library code for every Atto compiler is maintained once in
 The target is that 50–80% of each compiler's `core`, `alloc` and `std` code comes from there
 ([plan](https://github.com/atto-lang/atto-common-source/blob/main/docs/STDLIB_SHARING_PLAN_V1.md)).
 
-This repository does not pin any shared unit yet. When it starts shipping library code:
+The scalar bootstrap pins `core.identity`, `core.perf_ids`, and
+`core.u32_endian`. It admits one explicit import before a closed scalar main,
+such as `import fnc identity from core.identity;`,
+`import module PerfIds from core.perf_ids;`, or
+`import ns u32_endian as bytes from core.u32_endian;`. The compiler links the
+canonical source into its existing callable lowering. Integer AND (`&`),
+truncating left shift (`<<<`), and logical right shift (`>>>`) operate on
+64-bit integer bit patterns. Shift counts outside 0 through 63 produce the
+checked shift fault; invalid constant declarations fail compilation. Native
+tests exercise both code generation tiers across signed boundaries, probe
+IDs, the six byte-lane functions, and checked shift faults. Actor-only probe
+IDs remain outside these imports.
+Additional imports, allocator providers and hosted standard library providers
+are pending qualification.
+
+Use the shared source workflow for additions:
 
 * **Write portable library code in atto-common-source, not here.** That covers algorithms,
   data structures, policies, codecs and checked arithmetic written in Atto. Keep only

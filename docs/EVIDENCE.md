@@ -146,3 +146,31 @@ Three abstract single-space scheduler models were added and executed locally wit
 Locally executed host tests with Rust 1.85.1: 39 lib tests and 8 integration tests passed. The eight runtime tests exercise two real contending threads with exclusive critical sections (zero overlaps across 40,000 acquisition attempts), stale and forged release rejection, fail-closed exhaustion, FIFO order, the host-streak bound, a continuous host flood that still services the queued guest within the bound, and an overridden host bound. Git blob `3fb5b20825086a47849c5830f974f822aa8bf7d7`; SHA-256 `80b6c1608a2cdd894b8928556e13bc93723db24be65654c5554a61d898419f84`.
 
 Not implemented or proven: actors, mailboxes, wakeup lists, blocking waits, cancellation cleanup, guest-side scheduling, Loom/model checking of the atomics, and cross-backend parity. The thread tests exercise the atomic discipline, not a complete executor or memory-model refinement. The new [CI evidence policy](CI_EVIDENCE_POLICY.md) records exact-tree mirror execution, zero-step classification and claim boundaries.
+
+## Canonical unsigned 32-bit byte lanes and checked shifts
+
+The native Rust bootstrap admits `core.u32_endian` from the canonical
+common-source revision `879c6b45309a144a115f7e81b001749b5c51248e` through a
+registered namespace import. Its flat functions are linked through the
+existing lexical module resolver and callable lowering. The six exports
+implement byte extraction and little- and big-endian packing with integer
+AND and the two logical shifts. Invalid runtime shift counts have a distinct
+fixture exit status of 75. Invalid constant declarations fail admission.
+
+Local Unicorn 2.1.4 x86-64 execution used the actual ELF artifacts from both
+public compiler tiers. The 3,082 imported byte-lane and pack vectors per tier
+(6,164 total), 32 direct bitwise and first-fault cases across both tiers, 20
+previous identity and probe-ID cases, and four state-machine start/resume
+cases passed. Six additional CLI-produced guest comparisons passed. Fault
+cases had the expected exit status and empty stdout. The state-machine test
+checked both successful and invalid-distance resumption. The Linux-native
+integration tests compile with Rust 1.82.0 for x86-64 Linux, with origin
+execution still pending for this candidate.
+
+The updated abstract fault-order, folding and branch-selection models include
+shift-range faults. Local Z3 5.4.2 produced their expected transcripts. The
+new `verification/shift-guards.smt2` model produced three UNSAT safety checks
+and two SAT mutation witnesses, with Git blob
+`2a8ee7c7d111b40cb0fc6b1cc19a52fc76026cb7`. The proof establishes the abstract
+count-range and hardware mask relationships. Executed native ELF receipts
+provide the separate instruction-level evidence.

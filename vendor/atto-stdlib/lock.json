@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "upstream": {
+    "commit": "879c6b45309a144a115f7e81b001749b5c51248e",
+    "tree": "f8857a5d1c5bd18283f8b7d277bf67745caffa1b"
+  },
+  "units": [
+    {
+      "source": "stdlib/core/identity.atto",
+      "output": "library/core/identity.atto",
+      "source_sha256": "bed9da0b8cc8c9bee0e6e7fe302df1a1b2734699fd220f59af8a52ac67c18688",
+      "output_sha256": "bed9da0b8cc8c9bee0e6e7fe302df1a1b2734699fd220f59af8a52ac67c18688"
+    },
+    {
+      "source": "stdlib/core/perf_ids.atto",
+      "output": "library/core/perf_ids.atto",
+      "source_sha256": "b5dc78d384ff747b35c38b512fba14a17ada610d85374ac0242797165c00ff8e",
+      "output_sha256": "b5dc78d384ff747b35c38b512fba14a17ada610d85374ac0242797165c00ff8e"
+    },
+    {
+      "source": "stdlib/core/u32_endian.atto",
+      "output": "library/core/u32_endian.atto",
+      "source_sha256": "68c318400ae3d94689ae81d0fd6bf0e29f54990def2ddd859732a2fd9825090c",
+      "output_sha256": "68c318400ae3d94689ae81d0fd6bf0e29f54990def2ddd859732a2fd9825090c"
+    }
+  ]
+}
