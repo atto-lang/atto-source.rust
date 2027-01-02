@@ -44,7 +44,7 @@ fn inline(lowered: &str) -> Option<String> {
         let (_, body) = helper.split_once("{\n")?;
         let (first, rest) = body.split_once('\n')?;
         let text = if let Some(guard) = first.strip_prefix("  if ") {
-            let (condition, yes) = guard.strip_suffix("; fi")?.split_once(" then return ")?;
+            let (condition, yes) = guard.strip_suffix("; fi")?.split_once(" do return ")?;
             let no = rest.strip_prefix("  return ")?.strip_suffix(";\n")?;
             format!("(if {condition} then {yes} else {no} fi)")
         } else {
