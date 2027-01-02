@@ -70,6 +70,9 @@ pub enum Error {
     ConstDivisionByZero,
     UnknownName,
     DuplicateBinding,
+    /// `/` on two integers. It gives a `double` (atto-spec
+    /// decisions/2026-12-31), which this backend does not have.
+    IntDivision,
     Callback(&'static str),
     /// A module error; the text is its diagnostic code.
     Module(&'static str),
@@ -240,7 +243,9 @@ impl<'a> Parser<'a> {
         }
         if self.take(Token::Word("Integer")) {
             self.require(Token::Punct(b'.'))?;
-            let op = if self.take(Token::Word("rem")) {
+            let op = if self.take(Token::Word("div_trunc")) {
+                Op::Div
+            } else if self.take(Token::Word("rem")) {
                 Op::Rem
             } else if self.take(Token::Word("mod")) {
                 Op::Mod
@@ -278,7 +283,7 @@ impl<'a> Parser<'a> {
             let op = if self.take(Token::Punct(b'*')) {
                 Op::Mul
             } else if self.take(Token::Punct(b'/')) {
-                Op::Div
+                return Err(Error::IntDivision);
             } else {
                 break;
             };
@@ -414,7 +419,7 @@ fn resolve(e: &Expr, bindings: &[ConstBinding], in_const: bool) -> Result<HirExp
             )
         }
         Expr::Binary(op, a, b) => {
-            // The initial constexpr profile excludes named call syntax.
+            // Of the named integer operations, constexpr admits only div_trunc.
             if in_const && matches!(op, Op::Rem | Op::Mod) {
                 return Err(Error::Unsupported);
             }
@@ -2218,7 +2223,7 @@ mod parameter_tests {
         ));
         // Division by a parameter faults at evaluation, not at compile time.
         assert_eq!(
-            evaluate_args("pub fnc main(d: int): int { return 1 / d; }", &[0]),
+            evaluate_args("pub fnc main(d: int): int { return Integer.div_trunc(1, d); }", &[0]),
             Err(Error::DivisionByZero)
         );
         assert!(matches!(
@@ -2330,11 +2335,11 @@ mod native_layout_tests {
             "return 0;",
             "return 2+3*4;",
             "return 9223372036854775807+1;",
-            "return -7/3;",
+            "return Integer.div_trunc(-7,3);",
             "return Integer.rem(-7,3);",
             "return Integer.mod(-7,3);",
-            "return if true then 42 else 1/0 fi;",
-            "val x=if false then 1/0 else 21 fi; return x+1;",
+            "return if true then 42 else Integer.div_trunc(1,0) fi;",
+            "val x=if false then Integer.div_trunc(1,0) else 21 fi; return x+1;",
         ];
         for body in sources {
             let text = format!("pub fnc main(): int {{ {body} }}");
@@ -2560,8 +2565,8 @@ mod ir_differential {
     #[test]
     fn competing_faults_and_invalid_ir() {
         for source in [
-            "pub fnc main(): int { return (1 / 0) + (9223372036854775807 + 1); }",
-            "pub fnc main(): int { return (9223372036854775807 + 1) + (1 / 0); }",
+            "pub fnc main(): int { return Integer.div_trunc(1, 0) + (9223372036854775807 + 1); }",
+            "pub fnc main(): int { return (9223372036854775807 + 1) + Integer.div_trunc(1, 0); }",
         ] {
             check(&parse(source).unwrap());
         }

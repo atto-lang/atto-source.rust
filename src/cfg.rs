@@ -598,8 +598,8 @@ mod lowering_tests {
     #[test]
     fn nested_selection_and_runtime_binding_build_verified_cfg() {
         for src in [
-            "pub fnc main(): int { return 2+(if true then 40 else 1/0 fi); }",
-            "pub fnc main(): int { val x=if false then 1/0 else 21 fi; return x+x; }",
+            "pub fnc main(): int { return 2+(if true then 40 else Integer.div_trunc(1,0) fi); }",
+            "pub fnc main(): int { val x=if false then Integer.div_trunc(1,0) else 21 fi; return x+x; }",
             "pub fnc main(): int { return if true then if false then 1 else 42 fi else 0 fi; }",
         ] {
             let e = super::super::parse(src).unwrap();
@@ -734,11 +734,11 @@ mod independent_cfg {
     #[test]
     fn nested_condition_and_runtime_fault_order() {
         for s in [
-            "pub fnc main(): int { val x=if false then 1/0 else 21 fi; return x+x; }",
-            "pub fnc main(): int { val x=1/0; return if true then 42 else 0 fi; }",
-            "pub fnc main(): int { return if 1/0 eq 0 then 42 else 0 fi; }",
-            "pub fnc main(): int { return if (if true then 2 else 1/0 fi) eq 2 then 42 else 0 fi; }",
-            "pub fnc main(): int { val x=if true then 9223372036854775807+1 else 1/0 fi; return 42; }",
+            "pub fnc main(): int { val x=if false then Integer.div_trunc(1,0) else 21 fi; return x+x; }",
+            "pub fnc main(): int { val x=Integer.div_trunc(1,0); return if true then 42 else 0 fi; }",
+            "pub fnc main(): int { return if Integer.div_trunc(1,0) eq 0 then 42 else 0 fi; }",
+            "pub fnc main(): int { return if (if true then 2 else Integer.div_trunc(1,0) fi) eq 2 then 42 else 0 fi; }",
+            "pub fnc main(): int { val x=if true then 9223372036854775807+1 else Integer.div_trunc(1,0) fi; return 42; }",
         ]{
             let e=super::super::parse(s).unwrap();
             assert_eq!(interpret(&Builder::new().program(&e).unwrap()),super::super::evaluate(&e),"{s}");

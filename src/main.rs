@@ -85,6 +85,7 @@ fn run() -> Result<(), String> {
         atto_rust::Error::ConstDivisionByZero => "E_CONST_DIVISION_BY_ZERO".into(),
         atto_rust::Error::UnknownName => "E_UNKNOWN_NAME".into(),
         atto_rust::Error::DuplicateBinding => "E_DUPLICATE_BINDING".into(),
+        atto_rust::Error::IntDivision => "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not support here; use Integer.div_trunc(a, b) for whole-number division".into(),
         other => format!("E_{other:?}").to_uppercase(),
     })?;
     if let Some(output) = output {

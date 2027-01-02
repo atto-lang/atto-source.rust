@@ -4,6 +4,13 @@ fn source(e: &str) -> String {
     format!("pub fnc main(): int {{ return {e}; }}")
 }
 
+fn binary(op: &str, a: i64, b: i64) -> String {
+    match op {
+        "div_trunc" | "rem" | "mod" => format!("Integer.{op}({a}, {b})"),
+        _ => format!("({a}) {op} ({b})"),
+    }
+}
+
 /// Linux runners can briefly report ETXTBSY when a just-written guest is
 /// executed (filesystem/security scanning keeps a write reference open).
 /// Retry that one transient error instead of turning it into a test failure.
@@ -56,8 +63,8 @@ fn native_differential() {
     let mut count = 0;
     for a in values {
         for b in values {
-            for op in ["+", "-", "*", "/"] {
-                let s = source(&format!("({a}) {op} ({b})"));
+            for op in ["+", "-", "*", "div_trunc"] {
+                let s = source(&binary(op, a, b));
                 let expected = evaluate(&parse(&s).unwrap());
                 let path = dir.join(format!("guest-{count}"));
                 fs::write(&path, compile(&s).unwrap()).unwrap();
@@ -124,7 +131,7 @@ fn independent_checked_host_reference() {
     let mut cases = 0;
     for a in values {
         for b in values {
-            for op in ["+", "-", "*", "/"] {
+            for op in ["+", "-", "*", "div_trunc"] {
                 let (x, y) = (i128::from(a), i128::from(b));
                 let wide = match op {
                     "+" => Some(x + y),
@@ -141,7 +148,7 @@ fn independent_checked_host_reference() {
                 };
                 assert_eq!(checked, oracle);
                 {
-                    let s = source(&format!("({a}) {op} ({b})"));
+                    let s = source(&binary(op, a, b));
                     assert_eq!(evaluate(&parse(&s).unwrap()).ok(), oracle);
                 }
                 cases += 1;
@@ -213,16 +220,16 @@ fn division_order_and_fault_precedence() {
     let dir = std::env::temp_dir().join(format!("atto-rust-division-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i, (expr, code, value)) in [
-        ("-7 / 3", 0, Some(-2_i64)),
-        ("7 / -3", 0, Some(-2)),
-        ("-7 / -3", 0, Some(2)),
-        ("20 / 3 * 2", 0, Some(12)),
-        ("20 / (3 * 2)", 0, Some(3)),
-        ("-9223372036854775808 / -1", 70, None),
-        ("0 / 0", 71, None),
-        ("(1 / 0) + (9223372036854775807 + 1)", 71, None),
-        ("(9223372036854775807 + 1) + (1 / 0)", 70, None),
-        ("-9223372036854775808 / 1", 0, Some(i64::MIN)),
+        ("Integer.div_trunc(-7, 3)", 0, Some(-2_i64)),
+        ("Integer.div_trunc(7, -3)", 0, Some(-2)),
+        ("Integer.div_trunc(-7, -3)", 0, Some(2)),
+        ("Integer.div_trunc(20, 3) * 2", 0, Some(12)),
+        ("Integer.div_trunc(20, 3 * 2)", 0, Some(3)),
+        ("Integer.div_trunc(-9223372036854775808, -1)", 70, None),
+        ("Integer.div_trunc(0, 0)", 71, None),
+        ("Integer.div_trunc(1, 0) + (9223372036854775807 + 1)", 71, None),
+        ("(9223372036854775807 + 1) + Integer.div_trunc(1, 0)", 70, None),
+        ("Integer.div_trunc(-9223372036854775808, 1)", 0, Some(i64::MIN)),
     ]
     .into_iter()
     .enumerate()
@@ -238,6 +245,65 @@ fn division_order_and_fault_precedence() {
         }
     }
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn slash_on_integers_is_refused() {
+    for body in [
+        "return 7 / 2;",
+        "return 7/2;",
+        "return 1 + 8 / 3 * 2;",
+        "return 1/0;",
+        "return if true then 42 else 1/0 fi;",
+        "return Integer.div_trunc(7 / 2, 1);",
+        "return Integer.rem(7 / 2, 1);",
+        "const int a = 8 / 2; return a;",
+        "val x = 8 / 2; return 42;",
+    ] {
+        let s = format!("pub fnc main(): int {{ {body} }}");
+        assert_eq!(compile(&s), Err(Error::IntDivision), "{body}");
+        assert_eq!(
+            atto_rust::compile_optimized(&s),
+            Err(Error::IntDivision),
+            "{body}"
+        );
+    }
+    for s in [
+        "fnc half(int x): int { return x / 2; } pub fnc main(): int { return half(8); }",
+        "fnc half(int x): int { return Integer.div_trunc(x, 2); } pub fnc main(): int { return half(8 / 2); }",
+    ] {
+        assert_eq!(compile(s), Err(Error::IntDivision), "{s}");
+    }
+}
+
+#[test]
+fn whole_number_division_is_named() {
+    for (body, expected) in [
+        ("return Integer.div_trunc(7, 2);", Ok(3)),
+        ("return Integer.div_trunc(-7, 2);", Ok(-3)),
+        ("return Integer.div_trunc(7, -2);", Ok(-3)),
+        ("return Integer.div_trunc(20, Integer.div_trunc(3, 2));", Ok(20)),
+        ("const int a = Integer.div_trunc(9, 2); return a;", Ok(4)),
+        ("return Integer.div_trunc(1, 0);", Err(Error::DivisionByZero)),
+        (
+            "return Integer.div_trunc(-9223372036854775808, -1);",
+            Err(Error::Overflow),
+        ),
+    ] {
+        let s = format!("pub fnc main(): int {{ {body} }}");
+        assert_eq!(evaluate(&parse(&s).unwrap()), expected, "{body}");
+    }
+    let called = "fnc half(int x): int { return Integer.div_trunc(x, 2); } pub fnc main(): int { return half(9) * 2; }";
+    assert_eq!(evaluate(&parse(called).unwrap()), Ok(8));
+    for bad in [
+        "Integer.div_trunc(1)",
+        "Integer.div_trunc(1,2,3)",
+        "Integer.div_trunc(1,)",
+        "div_trunc(1,2)",
+        "Integer.div_floor(1,2)",
+    ] {
+        assert!(compile(&source(bad)).is_err(), "{bad}");
+    }
 }
 
 #[test]
@@ -334,7 +400,7 @@ fn named_remainder_native_differential() {
         ("Integer.rem(-9223372036854775808,-1)", Ok(0)),
         ("Integer.mod(Integer.rem(-7,3),3)*2", Ok(4)),
         ("Integer.mod(9223372036854775807+1,0)", Err(70)),
-        ("Integer.rem(1/0,9223372036854775807+1)", Err(71)),
+        ("Integer.rem(Integer.div_trunc(1,0),9223372036854775807+1)", Err(71)),
         ("Integer.mod(1,0)+1", Err(71)),
     ] {
         check(expr, expected);
@@ -353,7 +419,7 @@ fn nested_checked_arithmetic_against_independent_oracle() {
             Operation::Add => format!("({a}) + ({b})"),
             Operation::Sub => format!("({a}) - ({b})"),
             Operation::Mul => format!("({a}) * ({b})"),
-            Operation::Div => format!("({a}) / ({b})"),
+            Operation::Div => format!("Integer.div_trunc({a}, {b})"),
             Operation::Rem => format!("Integer.rem({a}, {b})"),
             Operation::Mod => format!("Integer.mod({a}, {b})"),
         }
@@ -441,11 +507,11 @@ fn optimized_admission_and_fault_fallback() {
     use atto_rust::compile_optimized;
     for expr in [
         "9223372036854775807+1",
-        "1/0",
-        "-9223372036854775808/-1",
-        "0*(1/0)",
-        "(1/0)+(9223372036854775807+1)",
-        "(9223372036854775807+1)+(1/0)",
+        "Integer.div_trunc(1,0)",
+        "Integer.div_trunc(-9223372036854775808,-1)",
+        "0*Integer.div_trunc(1,0)",
+        "Integer.div_trunc(1,0)+(9223372036854775807+1)",
+        "(9223372036854775807+1)+Integer.div_trunc(1,0)",
     ] {
         let s = source(expr);
         assert_eq!(
@@ -477,13 +543,8 @@ fn optimized_and_baseline_native_equivalence() {
     let mut count = 0;
     for a in xs {
         for b in xs {
-            for op in ["+", "-", "*", "/", "rem", "mod"] {
-                let expr = if op == "rem" || op == "mod" {
-                    format!("Integer.{op}({a},{b})")
-                } else {
-                    format!("({a}) {op} ({b})")
-                };
-                let s = source(&expr);
+            for op in ["+", "-", "*", "div_trunc", "rem", "mod"] {
+                let s = source(&binary(op, a, b));
                 let before = compile(&s).unwrap();
                 let after = compile_optimized(&s).unwrap();
                 let expected = evaluate(&parse(&s).unwrap());
@@ -543,7 +604,7 @@ fn typed_const_admission_and_values() {
             "const int a = 9223372036854775807+1; return 0;",
             Error::ConstOverflow,
         ),
-        ("int a = 1/0; return 0;", Error::ConstDivisionByZero),
+        ("int a = Integer.div_trunc(1,0); return 0;", Error::ConstDivisionByZero),
         ("int a = a; return a;", Error::UnknownName),
         ("int a = b; int b = 1; return a;", Error::UnknownName),
         (
@@ -577,17 +638,17 @@ fn runtime_val_admission_and_eager_faults() {
             "const int k = 2; val x = k+3; val int y = x*x; return x+y;",
             Ok(30),
         ),
-        ("val int x = 1/0; return 42;", Err(Error::DivisionByZero)),
+        ("val int x = Integer.div_trunc(1,0); return 42;", Err(Error::DivisionByZero)),
         (
             "val int x = 9223372036854775807+1; return 0;",
             Err(Error::Overflow),
         ),
         (
-            "val x = 1/0; val y = 9223372036854775807+1; return 0;",
+            "val x = Integer.div_trunc(1,0); val y = 9223372036854775807+1; return 0;",
             Err(Error::DivisionByZero),
         ),
         (
-            "val x = 9223372036854775807+1; val y = 1/0; return 0;",
+            "val x = 9223372036854775807+1; val y = Integer.div_trunc(1,0); return 0;",
             Err(Error::Overflow),
         ),
     ] {
@@ -619,10 +680,10 @@ fn runtime_val_native_cases() {
     for (i, (body, status, value)) in [
         ("val x=21; return x+x;", 0, 42_i64),
         ("val x=7; val y=x*x; return y-x;", 0, 42),
-        ("val x=1/0; return 42;", 71, 0),
+        ("val x=Integer.div_trunc(1,0); return 42;", 71, 0),
         ("val x=9223372036854775807+1; return 42;", 70, 0),
-        ("val x=1/0; val y=9223372036854775807+1; return 0;", 71, 0),
-        ("val x=9223372036854775807+1; val y=1/0; return 0;", 70, 0),
+        ("val x=Integer.div_trunc(1,0); val y=9223372036854775807+1; return 0;", 71, 0),
+        ("val x=9223372036854775807+1; val y=Integer.div_trunc(1,0); return 0;", 70, 0),
         ("val x=-7; return Integer.mod(x,3);", 0, 2),
         ("val x=9; val y=x; return y+x;", 0, 18),
     ]
@@ -647,18 +708,18 @@ fn runtime_val_native_cases() {
 #[test]
 fn value_if_admission() {
     for (expr, expected) in [
-        ("if true then 42 else 1/0 fi", Ok(42)),
-        ("if false then 1/0 else 42 fi", Ok(42)),
-        ("if 6*7 eq 42 then 42 else 1/0 fi", Ok(42)),
-        ("unless false then 42 else 1/0 fi", Ok(42)),
-        ("ifnot true then 1/0 else 42 fi", Ok(42)),
-        ("if 1/0 eq 0 then 42 else 0 fi", Err(Error::DivisionByZero)),
+        ("if true then 42 else Integer.div_trunc(1,0) fi", Ok(42)),
+        ("if false then Integer.div_trunc(1,0) else 42 fi", Ok(42)),
+        ("if 6*7 eq 42 then 42 else Integer.div_trunc(1,0) fi", Ok(42)),
+        ("unless false then 42 else Integer.div_trunc(1,0) fi", Ok(42)),
+        ("ifnot true then Integer.div_trunc(1,0) else 42 fi", Ok(42)),
+        ("if Integer.div_trunc(1,0) eq 0 then 42 else 0 fi", Err(Error::DivisionByZero)),
         (
             "if true then 9223372036854775807+1 else 42 fi",
             Err(Error::Overflow),
         ),
         (
-            "if true then if false then 1/0 else 42 fi else 1/0 fi",
+            "if true then if false then Integer.div_trunc(1,0) else 42 fi else Integer.div_trunc(1,0) fi",
             Ok(42),
         ),
     ] {
@@ -678,7 +739,7 @@ fn value_if_admission() {
     ] {
         assert!(compile(&source(expr)).is_err(), "{expr}");
     }
-    let s = "pub fnc main(): int { const int v = if true then 42 else 1/0 fi; return v; }";
+    let s = "pub fnc main(): int { const int v = if true then 42 else Integer.div_trunc(1,0) fi; return v; }";
     assert_eq!(evaluate(&parse(s).unwrap()), Ok(42));
     assert!(compile(s).is_ok());
 }
@@ -689,17 +750,17 @@ fn value_if_native_selected_arm() {
     let dir = std::env::temp_dir().join(format!("atto-rust-if-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i, (expr, status, value)) in [
-        ("if true then 42 else 1/0 fi", 0, 42_i64),
-        ("if false then 1/0 else 42 fi", 0, 42),
-        ("if 6*7 eq 42 then 42 else 1/0 fi", 0, 42),
-        ("if 1 eq 2 then 1/0 else 42 fi", 0, 42),
-        ("ifnot true then 1/0 else 42 fi", 0, 42),
-        ("unless false then 42 else 1/0 fi", 0, 42),
-        ("if 1/0 eq 0 then 42 else 0 fi", 71, 0),
+        ("if true then 42 else Integer.div_trunc(1,0) fi", 0, 42_i64),
+        ("if false then Integer.div_trunc(1,0) else 42 fi", 0, 42),
+        ("if 6*7 eq 42 then 42 else Integer.div_trunc(1,0) fi", 0, 42),
+        ("if 1 eq 2 then Integer.div_trunc(1,0) else 42 fi", 0, 42),
+        ("ifnot true then Integer.div_trunc(1,0) else 42 fi", 0, 42),
+        ("unless false then 42 else Integer.div_trunc(1,0) fi", 0, 42),
+        ("if Integer.div_trunc(1,0) eq 0 then 42 else 0 fi", 71, 0),
         ("if true then 9223372036854775807+1 else 42 fi", 70, 0),
-        ("if false then 42 else 1/0 fi", 71, 0),
+        ("if false then 42 else Integer.div_trunc(1,0) fi", 71, 0),
         (
-            "if true then if false then 1/0 else 42 fi else 1/0 fi",
+            "if true then if false then Integer.div_trunc(1,0) else 42 fi else Integer.div_trunc(1,0) fi",
             0,
             42,
         ),
@@ -728,27 +789,27 @@ fn cfg_phi_native_runtime_bindings() {
     let dir = std::env::temp_dir().join(format!("atto-rust-cfg-{}", std::process::id()));
     fs::create_dir(&dir).unwrap();
     for (i, (body, status, value)) in [
-        ("val x=if false then 1/0 else 21 fi; return x+x;", 0, 42_i64),
-        ("return 2+(if true then 40 else 1/0 fi);", 0, 42),
-        ("val x=21; return if x eq 21 then x+x else 1/0 fi;", 0, 42),
-        ("val x=if true then 1/0 else 21 fi; return 42;", 71, 0),
+        ("val x=if false then Integer.div_trunc(1,0) else 21 fi; return x+x;", 0, 42_i64),
+        ("return 2+(if true then 40 else Integer.div_trunc(1,0) fi);", 0, 42),
+        ("val x=21; return if x eq 21 then x+x else Integer.div_trunc(1,0) fi;", 0, 42),
+        ("val x=if true then Integer.div_trunc(1,0) else 21 fi; return 42;", 71, 0),
         (
             "val x=if true then 9223372036854775807+1 else 21 fi; return 42;",
             70,
             0,
         ),
         (
-            "return (if true then 40 else 0 fi)+(if false then 1/0 else 2 fi);",
+            "return (if true then 40 else 0 fi)+(if false then Integer.div_trunc(1,0) else 2 fi);",
             0,
             42,
         ),
         (
-            "val x=if true then 40 else 1/0 fi; val y=if x eq 40 then 2 else 1/0 fi; return x+y;",
+            "val x=if true then 40 else Integer.div_trunc(1,0) fi; val y=if x eq 40 then 2 else Integer.div_trunc(1,0) fi; return x+y;",
             0,
             42,
         ),
         (
-            "return if (if true then 2 else 1/0 fi) eq 2 then 42 else 0 fi;",
+            "return if (if true then 2 else Integer.div_trunc(1,0) fi) eq 2 then 42 else 0 fi;",
             0,
             42,
         ),

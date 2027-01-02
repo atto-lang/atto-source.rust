@@ -73,14 +73,14 @@ struct Scope<'a> {
 fn index(names: &[&str], n: &str) -> R<usize> {
     names.iter().position(|s| *s == n).ok_or(Error::UnknownName)
 }
-fn operator(p: &Parser) -> Option<(Op, u8)> {
-    match p.tokens.get(p.at)? {
-        P(b'+') => Some((Op::Add, 1)),
-        P(b'-') => Some((Op::Sub, 1)),
-        P(b'*') => Some((Op::Mul, 2)),
-        P(b'/') => Some((Op::Div, 2)),
+fn operator(p: &Parser) -> R<Option<(Op, u8)>> {
+    Ok(match p.tokens.get(p.at) {
+        Some(P(b'+')) => Some((Op::Add, 1)),
+        Some(P(b'-')) => Some((Op::Sub, 1)),
+        Some(P(b'*')) => Some((Op::Mul, 2)),
+        Some(P(b'/')) => return Err(Error::IntDivision),
         _ => None,
-    }
+    })
 }
 impl<'a> Parser<'a> {
     fn literal(&mut self) -> R<i64> {
@@ -104,6 +104,13 @@ impl<'a> Parser<'a> {
             let v = self.term(s, 0, d + 1)?;
             self.require(P(b')'))?;
             v
+        } else if self.take(W("Integer")) {
+            self.sequence([P(b'.'), W("div_trunc"), P(b'(')])?;
+            let a = self.term(s, 0, d + 1)?;
+            self.require(P(b','))?;
+            let b = self.term(s, 0, d + 1)?;
+            self.require(P(b')'))?;
+            Term::Bin(Op::Div, Box::new(a), Box::new(b))
         } else if self.tokens.get(self.at) == Some(&W("self")) {
             Term::Field(self.field(s)?)
         } else if matches!(self.tokens.get(self.at), Some(W(_))) {
@@ -119,7 +126,7 @@ impl<'a> Parser<'a> {
         } else {
             Term::Num(self.literal()?)
         };
-        while let Some((op, level)) = operator(self) {
+        while let Some((op, level)) = operator(self)? {
             if level < min {
                 break;
             }
@@ -382,6 +389,13 @@ impl<'a> Lower<'a> {
                 p.require(P(b')'))?;
                 v
             }
+        } else if p.take(W("Integer")) {
+            p.sequence([P(b'.'), W("div_trunc"), P(b'(')])?;
+            let a = self.expr(p, 0, d + 1, true)?;
+            p.require(P(b','))?;
+            let b = self.expr(p, 0, d + 1, true)?;
+            p.require(P(b')'))?;
+            self.binary(Op::Div, a, b)?
         } else if let Some(W(n)) = p.tokens.get(p.at) {
             if let Some(&slot) = self.values.get(n) {
                 p.at += 1;
@@ -400,7 +414,7 @@ impl<'a> Lower<'a> {
         } else {
             self.emit(HirKind::Literal(p.literal()?))?
         };
-        while let Some((op, level)) = operator(p) {
+        while let Some((op, level)) = operator(p)? {
             if level < min {
                 break;
             }
@@ -784,7 +798,7 @@ mod tests {
         assert!(parse(&src.replace("f(f(x))", "f(f(z))")).is_err());
         let unused = src
             .replace("f(f(x))+f(x)", "3")
-            .replace("diff(22,2)", "1/0");
+            .replace("diff(22,2)", "Integer.div_trunc(1,0)");
         assert_eq!(
             evaluate(&parse(&unused).unwrap()),
             Err(Error::DivisionByZero)
@@ -825,7 +839,7 @@ mod tests {
             assert!(compile(&src.replace("sub(4)", bad)).is_err());
         }
         let trap = src
-            .replace("26, 5", "1/0, 5")
+            .replace("26, 5", "Integer.div_trunc(1,0), 5")
             .replace("sub(4)", "sub(9223372036854775807+1)");
         assert_eq!(evaluate(&parse(&trap).unwrap()), Err(Error::DivisionByZero));
     }

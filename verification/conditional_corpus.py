@@ -15,21 +15,21 @@ def corpus():
         cases.append(dict(id=name, source='pub fnc main(): int { '+body+' }',
                           expected=dict(kind=kind, value=value)))
     for flag in ('true', 'false'):
-        for name, good, bad, kind in [('zero', '42', '1/0', 'division_by_zero'),
+        for name, good, bad, kind in [('zero', '42', 'Integer.div_trunc(1,0)', 'division_by_zero'),
                                       ('overflow', '42', '9223372036854775807+1', 'overflow')]:
             y, n = (good, bad) if flag == 'true' else (bad, good)
             add(f'{flag}-{name}-skip', f'return if {flag} then {y} else {n} fi;', 'value', 42)
             add(f'{flag}-{name}-selected', f'return if {flag} then {n} else {y} fi;', kind)
-    add('predicate-zero', 'return if 1/0 eq 0 then 42 else 0 fi;', 'division_by_zero')
+    add('predicate-zero', 'return if Integer.div_trunc(1,0) eq 0 then 42 else 0 fi;', 'division_by_zero')
     add('predicate-overflow', 'return if 9223372036854775807+1 eq 0 then 42 else 0 fi;', 'overflow')
-    add('nested', 'return if (if true then 2 else 1/0 fi) eq 2 then 42 else 0 fi;', 'value', 42)
-    add('reused-local', 'val x=if false then 1/0 else 21 fi; return x+x;', 'value', 42)
-    add('eager-local', 'val x=1/0; return if true then 42 else 0 fi;', 'division_by_zero')
-    add('eager-local-overflow', 'val x=9223372036854775807+1; return if true then 42 else 1/0 fi;', 'overflow')
-    add('arithmetic-join', 'return 2+(if true then 40 else 1/0 fi);', 'value', 42)
-    add('negative-value', 'return if false then 1/0 else -42 fi;', 'value', -42)
-    add('unless', 'return unless false then 42 else 1/0 fi;', 'value', 42)
-    add('ifnot', 'return ifnot true then 1/0 else 42 fi;', 'value', 42)
+    add('nested', 'return if (if true then 2 else Integer.div_trunc(1,0) fi) eq 2 then 42 else 0 fi;', 'value', 42)
+    add('reused-local', 'val x=if false then Integer.div_trunc(1,0) else 21 fi; return x+x;', 'value', 42)
+    add('eager-local', 'val x=Integer.div_trunc(1,0); return if true then 42 else 0 fi;', 'division_by_zero')
+    add('eager-local-overflow', 'val x=9223372036854775807+1; return if true then 42 else Integer.div_trunc(1,0) fi;', 'overflow')
+    add('arithmetic-join', 'return 2+(if true then 40 else Integer.div_trunc(1,0) fi);', 'value', 42)
+    add('negative-value', 'return if false then Integer.div_trunc(1,0) else -42 fi;', 'value', -42)
+    add('unless', 'return unless false then 42 else Integer.div_trunc(1,0) fi;', 'value', 42)
+    add('ifnot', 'return ifnot true then Integer.div_trunc(1,0) else 42 fi;', 'value', 42)
     for name, body, code in [
         ('missing-else', 'return if true then 42 fi;', 'E_SYNTAX'),
         ('int-predicate', 'return if 1 then 42 else 0 fi;', 'E_SYNTAX'),

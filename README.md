@@ -141,7 +141,7 @@ The guest writes one little-endian signed-i64 value to stdout; overflow exits wi
 
 See [roadmap](docs/roadmap.md), [AOT and concurrency contract](docs/AOT_AND_CONCURRENCY_SAFETY.md), [CI evidence policy](docs/CI_EVIDENCE_POLICY.md) and [evidence ledger](docs/EVIDENCE.md). The compiler-native indexing protocol is [atto-index-facts-v1](https://github.com/atto-lang/atto-index.rs/blob/main/docs/FACTS_V1.md); producer integration is planned, not implemented.
 
-The checked arithmetic draft additionally implements `Integer.rem(a,b)` (dividend-signed) and `Integer.mod(a,b)` (Euclidean); native CI is not yet executed for this candidate. Division and named remainder/modulus reject zero distinctly. See the numeric semantics target in atto-spec. No arbitrary calls or typed recoverable-error runtime are admitted.
+The checked arithmetic draft additionally implements `Integer.div_trunc(a,b)` (truncates toward zero), `Integer.rem(a,b)` (dividend-signed) and `Integer.mod(a,b)` (Euclidean); native CI is not yet executed for this candidate. All three reject zero distinctly. `/` is refused with `E_INT_DIVISION`: on two integers it gives a `double`, which this backend does not have. See the numeric semantics target in atto-spec. No arbitrary calls or typed recoverable-error runtime are admitted.
 
 <!-- shared-stdlib:begin -->
 ## Shared core, alloc and std source
