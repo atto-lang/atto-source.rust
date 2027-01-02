@@ -16,6 +16,12 @@
       "output": "library/core/perf_ids.atto",
       "source_sha256": "b5dc78d384ff747b35c38b512fba14a17ada610d85374ac0242797165c00ff8e",
       "output_sha256": "b5dc78d384ff747b35c38b512fba14a17ada610d85374ac0242797165c00ff8e"
+    },
+    {
+      "source": "stdlib/core/u32_endian.atto",
+      "output": "library/core/u32_endian.atto",
+      "source_sha256": "68c318400ae3d94689ae81d0fd6bf0e29f54990def2ddd859732a2fd9825090c",
+      "output_sha256": "68c318400ae3d94689ae81d0fd6bf0e29f54990def2ddd859732a2fd9825090c"
     }
   ]
 }

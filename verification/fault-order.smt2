@@ -1,10 +1,10 @@
-; Abstract first-fault composition: 0 = success, 1 = overflow, 2 = zero divisor.
+; Abstract first-fault composition: 0 = success, 1 = overflow, 2 = zero divisor, 3 = invalid shift distance.
 ; This is not a proof of Rust execution or native lowering.
 (set-logic QF_LIA)
 (declare-const l Int)
 (declare-const r Int)
 (declare-const op Int)
-(assert (and (<= 0 l) (<= l 2) (<= 0 r) (<= r 2) (<= 0 op) (<= op 2)))
+(assert (and (<= 0 l) (<= l 3) (<= 0 r) (<= r 3) (<= 0 op) (<= op 3)))
 (define-fun first ((a Int) (b Int)) Int (ite (= a 0) b a))
 (define-fun result () Int (first (first l r) op))
 (push)

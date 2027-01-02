@@ -1,10 +1,10 @@
-; Abstract branch outcome, 0 success, 1 overflow, 2 zero divisor.
+; Abstract branch outcome, 0 success, 1 overflow, 2 zero divisor, 3 invalid shift distance.
 (set-logic QF_LIA)
 (declare-const c Int)
 (declare-const y Int)
 (declare-const n Int)
 (declare-const flag Bool)
-(assert (and (<= 0 c) (<= c 2) (<= 0 y) (<= y 2) (<= 0 n) (<= n 2)))
+(assert (and (<= 0 c) (<= c 3) (<= 0 y) (<= y 3) (<= 0 n) (<= n 3)))
 (define-fun result () Int (ite (= c 0) (ite flag y n) c))
 (push)
 (assert (and (not (= c 0)) (not (= result c))))

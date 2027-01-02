@@ -113,3 +113,31 @@ fn suspending_guest_resumes_from_frame_record() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn suspending_guest_checks_shift_count_on_resume() {
+    let dir = std::env::temp_dir().join(format!("atto-rust-suspend-shift-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let src = "pub fnc main():int{val distance=await upstream(42);return 1 <<< distance;}";
+    let path = dir.join("shift-resume");
+    std::fs::write(&path, compile_args(src, &[]).unwrap()).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let first = run_guest_with(&path, &[], &[]);
+    assert_eq!(first.status.code(), Some(72));
+    let arg = i64::from_le_bytes(first.stdout[8..16].try_into().unwrap());
+    let frame_count = i64::from_le_bytes(first.stdout[16..24].try_into().unwrap());
+    assert_eq!(arg, 42);
+    assert_eq!(first.stdout.len(), 24 + frame_count as usize * 8);
+    for (distance, status, value) in [(63, 0, i64::MIN), (64, 75, 0), (-1, 75, 0)] {
+        let mut input = first.stdout[24..].to_vec();
+        input.extend_from_slice(&i64::to_le_bytes(distance));
+        let resumed = run_guest_with(&path, &["1"], &input);
+        assert_eq!(resumed.status.code(), Some(status));
+        if status == 0 {
+            assert_eq!(resumed.stdout, value.to_le_bytes());
+        } else {
+            assert!(resumed.stdout.is_empty());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -1,10 +1,10 @@
-; Abstract success-only folding policy, with independent value agreement.
+; Abstract success-only folding policy, with independent value agreement. Shift faults use abstract status 3.
 (set-logic QF_LIA)
 (declare-const original-status Int)
 (declare-const original-value Int)
 (declare-const candidate-status Int)
 (declare-const candidate-value Int)
-(assert (and (<= 0 original-status) (<= original-status 2) (<= 0 candidate-status) (<= candidate-status 2)))
+(assert (and (<= 0 original-status) (<= original-status 3) (<= 0 candidate-status) (<= candidate-status 3)))
 (define-fun admit () Bool (and (= original-status 0) (= candidate-status 0) (= original-value candidate-value)))
 (define-fun output-status () Int (ite admit 0 original-status))
 (define-fun output-value () Int (ite admit candidate-value original-value))

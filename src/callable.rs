@@ -75,10 +75,13 @@ fn index(names: &[&str], n: &str) -> R<usize> {
 }
 fn operator(p: &Parser) -> Option<(Op, u8)> {
     match p.tokens.get(p.at)? {
-        P(b'+') => Some((Op::Add, 1)),
-        P(b'-') => Some((Op::Sub, 1)),
-        P(b'*') => Some((Op::Mul, 2)),
-        P(b'/') => Some((Op::Div, 2)),
+        P(b'&') => Some((Op::BitAnd, 1)),
+        Token::ShiftLeft => Some((Op::ShiftLeft, 2)),
+        Token::ShiftRight => Some((Op::ShiftRight, 2)),
+        P(b'+') => Some((Op::Add, 3)),
+        P(b'-') => Some((Op::Sub, 3)),
+        P(b'*') => Some((Op::Mul, 4)),
+        P(b'/') => Some((Op::Div, 4)),
         _ => None,
     }
 }

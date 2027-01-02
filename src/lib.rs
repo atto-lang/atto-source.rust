@@ -22,6 +22,9 @@ pub enum Op {
     Div,
     Rem,
     Mod,
+    BitAnd,
+    ShiftLeft,
+    ShiftRight,
 }
 #[derive(Debug)]
 pub enum Expr {
@@ -66,8 +69,10 @@ pub enum Error {
     LiteralRange,
     Overflow,
     DivisionByZero,
+    ShiftRange,
     ConstOverflow,
     ConstDivisionByZero,
+    ConstShiftRange,
     UnknownName,
     DuplicateBinding,
     Callback(&'static str),
@@ -86,6 +91,8 @@ enum Token<'a> {
     DotBang,
     FatArrow,
     ThinArrow,
+    ShiftLeft,
+    ShiftRight,
 }
 fn lex(s: &str) -> Result<Vec<Token<'_>>, Error> {
     lex_starts(s).map(|(tokens, _)| tokens)
@@ -148,6 +155,9 @@ fn lex_starts(s: &str) -> Result<(Vec<Token<'_>>, Vec<usize>), Error> {
                 return Err(Error::Syntax);
             }
             out.push(Token::Scoped(&s[member..i]));
+        } else if s[i..].starts_with("<<<") || s[i..].starts_with(">>>") {
+            out.push(if b[i] == b'<' { Token::ShiftLeft } else { Token::ShiftRight });
+            i += 3;
         } else if s[i..].starts_with("|>") || s[i..].starts_with("<-") {
             out.push(if b[i] == b'|' { Token::Pipe } else { Token::Assign });
             i += 2;
@@ -162,7 +172,7 @@ fn lex_starts(s: &str) -> Result<(Vec<Token<'_>>, Vec<usize>), Error> {
         } else if s[i..].starts_with("=>") || s[i..].starts_with("->") {
             out.push(if b[i] == b'=' { Token::FatArrow } else { Token::ThinArrow });
             i += 2;
-        } else if b"():{};+-*/.,=|$!@<>".contains(&b[i]) {
+        } else if b"():{};+-*/.,=|$!@<>&".contains(&b[i]) {
             out.push(Token::Punct(b[i]));
             i += 1;
         } else {
@@ -218,7 +228,8 @@ impl<'a> Parser<'a> {
             } else if self.take(Token::Word("false")) {
                 Predicate::Bool(false)
             } else {
-                let a = self.expr(depth + 1)?;
+                // Bitwise AND has lower precedence than a comparison.
+                let a = self.shift(depth + 1)?;
                 let order = if self.take(Token::Word("eq")) {
                     Order::Equal
                 } else if self.take(Token::Punct(b'<')) {
@@ -228,7 +239,7 @@ impl<'a> Parser<'a> {
                 } else {
                     return Err(Error::Syntax);
                 };
-                let b = self.expr(depth + 1)?;
+                let b = self.shift(depth + 1)?;
                 Predicate::Compare(order, Box::new(a), Box::new(b))
             };
             self.require(Token::Word("then"))?;
@@ -292,7 +303,7 @@ impl<'a> Parser<'a> {
         }
         Ok(e)
     }
-    fn expr(&mut self, depth: usize) -> Result<Expr, Error> {
+    fn additive(&mut self, depth: usize) -> Result<Expr, Error> {
         let mut e = self.product(depth)?;
         loop {
             let op = if self.take(Token::Punct(b'+')) {
@@ -303,6 +314,27 @@ impl<'a> Parser<'a> {
                 break;
             };
             e = Expr::Binary(op, Box::new(e), Box::new(self.product(depth)?));
+        }
+        Ok(e)
+    }
+    fn shift(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.additive(depth)?;
+        loop {
+            let op = if self.take(Token::ShiftLeft) {
+                Op::ShiftLeft
+            } else if self.take(Token::ShiftRight) {
+                Op::ShiftRight
+            } else {
+                break;
+            };
+            e = Expr::Binary(op, Box::new(e), Box::new(self.additive(depth)?));
+        }
+        Ok(e)
+    }
+    fn expr(&mut self, depth: usize) -> Result<Expr, Error> {
+        let mut e = self.shift(depth)?;
+        while self.take(Token::Punct(b'&')) {
+            e = Expr::Binary(Op::BitAnd, Box::new(e), Box::new(self.shift(depth)?));
         }
         Ok(e)
     }
@@ -532,17 +564,25 @@ fn registered_import(source: &str) -> Result<Option<LinkedCoreSource>, Error> {
     if !matches!(tokens.first(), Some(W("import"))) {
         return Ok(None);
     }
-    let (canonical, imported_function) = match tokens.as_slice() {
+    let (canonical, imported_function, namespace, end_token) = match tokens.as_slice() {
         [W("import"), W("fnc"), W("identity"), W("from"), W("core"), P(b'.'), W("identity"), P(b';'), ..] =>
-            (include_str!("../library/core/identity.atto"), Some("identity")),
+            (include_str!("../library/core/identity.atto"), Some("identity"), None, 7),
         [W("import"), W("module"), W("PerfIds"), W("from"), W("core"), P(b'.'), W("perf_ids"), P(b';'), ..] =>
-            (include_str!("../library/core/perf_ids.atto"), None),
+            (include_str!("../library/core/perf_ids.atto"), None, None, 7),
+        [W("import"), W("namespace" | "ns"), W("u32_endian"), W("from"), W("core"), P(b'.'), W("u32_endian"), P(b';'), ..] =>
+            (include_str!("../library/core/u32_endian.atto"), None, Some("u32_endian"), 7),
+        [W("import"), W("namespace" | "ns"), W("u32_endian"), W("as"), W(binding), W("from"), W("core"), P(b'.'), W("u32_endian"), P(b';'), ..] =>
+            (include_str!("../library/core/u32_endian.atto"), None, Some(*binding), 9),
         _ => return Err(Error::Unsupported),
     };
-    Ok(Some(LinkedCoreSource {
-        source: format!("{canonical}\n{}", &source[starts[7] + 1..]),
-        imported_function,
-    }))
+    let guest = &source[starts[end_token] + 1..];
+    let source = match namespace {
+        // Namespace imports give flat canonical functions a lexical scope.
+        // The existing module resolver validates aliases, members and arity.
+        Some(binding) => format!("define module {binding} as\n{canonical}\nend\n{guest}"),
+        None => format!("{canonical}\n{guest}"),
+    };
+    Ok(Some(LinkedCoreSource { source, imported_function }))
 }
 
 fn parse_hir(source: &str) -> Result<HirProgram, Error> {
@@ -627,6 +667,7 @@ fn parse_hir(source: &str) -> Result<HirProgram, Error> {
             BindingValue::Const(evaluate(&resolved).map_err(|e| match e {
                 Error::Overflow => Error::ConstOverflow,
                 Error::DivisionByZero => Error::ConstDivisionByZero,
+                Error::ShiftRange => Error::ConstShiftRange,
                 other => other,
             })?)
         } else {
@@ -812,6 +853,18 @@ fn evaluate_local(
                         return Err(Error::DivisionByZero);
                     }
                     a.rem_euclid(b)
+                }
+                Op::BitAnd => i128::from((a as i64) & (b as i64)),
+                Op::ShiftLeft | Op::ShiftRight => {
+                    if !(0..64).contains(&b) {
+                        return Err(Error::ShiftRange);
+                    }
+                    let bits = if *op == Op::ShiftLeft {
+                        (a as u64) << (b as u32)
+                    } else {
+                        (a as u64) >> (b as u32)
+                    };
+                    i128::from(bits as i64)
                 }
             };
             i64::try_from(n).map_err(|_| Error::Overflow)
@@ -1547,12 +1600,28 @@ fn emit_checked(
     code: &mut Vec<u8>,
     branches: &mut Vec<usize>,
     zero_branches: &mut Vec<usize>,
+    shift_branches: &mut Vec<usize>,
 ) -> Result<(), Error> {
     code.extend([0x58, 0x59]); // pop right into rax, left into rcx
     match op {
         Op::Add => code.extend([0x48, 0x01, 0xc8]),
         Op::Sub => code.extend([0x48, 0x29, 0xc1, 0x48, 0x89, 0xc8]),
         Op::Mul => code.extend([0x48, 0x0f, 0xaf, 0xc1]),
+        Op::BitAnd => {
+            code.extend([0x48, 0x21, 0xc8, 0x50]); // and rax, rcx; push rax
+            return Ok(());
+        }
+        Op::ShiftLeft | Op::ShiftRight => {
+            // Reject invalid distances before the x86 instruction can mask
+            // CL to six bits. The unsigned comparison also rejects negatives.
+            code.extend([0x48, 0x83, 0xf8, 0x3f, 0x0f, 0x87]); // cmp rax,63; ja rel32
+            shift_branches.push(code.len());
+            code.extend([0; 4]);
+            code.extend([0x48, 0x91]); // xchg rax,rcx (left operand, count)
+            let instruction = if *op == Op::ShiftLeft { 0xe0 } else { 0xe8 };
+            code.extend([0x48, 0xd3, instruction, 0x50]); // shl/shr rax,cl; push rax
+            return Ok(());
+        }
         Op::Div => {
             // RAX = right, RCX = left. Swap for signed division.
             code.extend([0x48, 0x91, 0x48, 0x85, 0xc9, 0x0f, 0x84]);
@@ -1614,6 +1683,7 @@ fn emit(
     code: &mut Vec<u8>,
     branches: &mut Vec<usize>,
     zero_branches: &mut Vec<usize>,
+    shift_branches: &mut Vec<usize>,
 ) -> Result<(), Error> {
     if mir
         .0
@@ -1641,7 +1711,7 @@ fn emit(
                 code.extend(n.to_le_bytes());
                 code.push(0x50); // push operand
             }
-            Inst::Checked(op) => emit_checked(op, code, branches, zero_branches)?,
+            Inst::Checked(op) => emit_checked(op, code, branches, zero_branches, shift_branches)?,
         }
     }
     code.push(0x58); // sole verified result
@@ -1662,6 +1732,7 @@ fn emit_state_machine(
     code: &mut Vec<u8>,
     branches: &mut Vec<usize>,
     zero_branches: &mut Vec<usize>,
+    shift_branches: &mut Vec<usize>,
 ) -> Result<(), Error> {
     // rcx = resume state; parse argv[1] when argc >= 2.
     code.extend([0x48, 0x8b, 0x04, 0x24]); // mov rax, [rsp] (argc)
@@ -1724,7 +1795,7 @@ fn emit_state_machine(
                     code.extend(n.to_le_bytes());
                     code.push(0x50);
                 }
-                StateInst::Checked(op) => emit_checked(op, code, branches, zero_branches)?,
+                StateInst::Checked(op) => emit_checked(op, code, branches, zero_branches, shift_branches)?,
                 StateInst::Load(slot) => {
                     code.extend([0x48, 0x8b, 0x85]);
                     code.extend(((slot * 8) as u32).to_le_bytes());
@@ -1834,7 +1905,8 @@ fn put64(b: &mut [u8], off: usize, n: u64) {
     b[off..off + 8].copy_from_slice(&n.to_le_bytes());
 }
 /// Linux x86-64 standalone ELF. Trusted fixture ABI: stdout = 8 LE bytes;
-/// exit 70 on checked arithmetic overflow; 71 on zero divisor; 74 on unsuccessful write.
+/// Exit 70 on checked arithmetic overflow, 71 on zero divisor,
+/// 74 on unsuccessful write, and 75 on invalid shift distance.
 pub fn compile(source: &str) -> Result<Vec<u8>, Error> {
     compile_with_folding(source, false)
 }
@@ -1858,6 +1930,9 @@ fn checked_ssa_value(ssa: &[Ssa], result: usize) -> Result<i64, Error> {
                     Op::Div => Operation::Div,
                     Op::Rem => Operation::Rem,
                     Op::Mod => Operation::Mod,
+                    Op::BitAnd => Operation::BitAnd,
+                    Op::ShiftLeft => Operation::ShiftLeft,
+                    Op::ShiftRight => Operation::ShiftRight,
                 };
                 checked(
                     op,
@@ -1867,6 +1942,7 @@ fn checked_ssa_value(ssa: &[Ssa], result: usize) -> Result<i64, Error> {
                 .map_err(|fault| match fault {
                     Fault::Overflow => Error::Overflow,
                     Fault::DivisionByZero => Error::DivisionByZero,
+                    Fault::ShiftRange => Error::ShiftRange,
                 })?
             }
             Ssa::Suspend { .. } => return Err(Error::Unsupported),
@@ -2021,11 +2097,15 @@ fn execute_segment(
                     Op::Div => arithmetic_reference::Operation::Div,
                     Op::Rem => arithmetic_reference::Operation::Rem,
                     Op::Mod => arithmetic_reference::Operation::Mod,
+                    Op::BitAnd => arithmetic_reference::Operation::BitAnd,
+                    Op::ShiftLeft => arithmetic_reference::Operation::ShiftLeft,
+                    Op::ShiftRight => arithmetic_reference::Operation::ShiftRight,
                 };
                 stack.push(arithmetic_reference::checked(operation, lhs, rhs).map_err(
                     |fault| match fault {
                         arithmetic_reference::Fault::Overflow => Error::Overflow,
                         arithmetic_reference::Fault::DivisionByZero => Error::DivisionByZero,
+                        arithmetic_reference::Fault::ShiftRange => Error::ShiftRange,
                     },
                 )?);
             }
@@ -2069,8 +2149,9 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
     let mut code = Vec::new();
     let mut branches = Vec::new();
     let mut zero_branches = Vec::new();
+    let mut shift_branches = Vec::new();
     if cfg::contains_selection(e) {
-        cfg::emit_program(e, &mut code, &mut branches, &mut zero_branches)?;
+        cfg::emit_program(e, &mut code, &mut branches, &mut zero_branches, &mut shift_branches)?;
     } else {
         let mut ssa = Vec::new();
         let result = lower_ssa(e, &mut ssa)?;
@@ -2078,7 +2159,7 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
             // State-machine emission: suspending programs have no
             // synchronous MIR form and are never folded.
             let machine = ssa_to_state_machine(&ssa, result)?;
-            emit_state_machine(&machine, &mut code, &mut branches, &mut zero_branches)?;
+            emit_state_machine(&machine, &mut code, &mut branches, &mut zero_branches, &mut shift_branches)?;
         } else {
             cfg::validate_scalar(&ssa, result)?;
             let runtime = matches!(e, Expr::Block(_, _));
@@ -2093,7 +2174,7 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
             } else {
                 mir
             };
-            emit(&mir, &mut code, &mut branches, &mut zero_branches)?;
+            emit(&mir, &mut code, &mut branches, &mut zero_branches, &mut shift_branches)?;
         }
     }
     code.extend([
@@ -2110,6 +2191,13 @@ fn compile_expr(e: &Expr, folding: bool) -> Result<Vec<u8>, Error> {
     }
     for off in branches {
         patch_forward32(&mut code, off, overflow)?;
+    }
+    if !shift_branches.is_empty() {
+        let shift_range = code.len();
+        emit_exit(&mut code, 75);
+        for off in shift_branches {
+            patch_forward32(&mut code, off, shift_range)?;
+        }
     }
     const HEADER: usize = 64 + 2 * 56;
     const BASE: u64 = 0x400000;
@@ -2150,11 +2238,15 @@ pub mod arithmetic_reference {
         Div,
         Rem,
         Mod,
+        BitAnd,
+        ShiftLeft,
+        ShiftRight,
     }
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Fault {
         Overflow,
         DivisionByZero,
+        ShiftRange,
     }
     pub fn checked(op: Operation, a: i64, b: i64) -> Result<i64, Fault> {
         if matches!(op, Operation::Div | Operation::Rem | Operation::Mod) && b == 0 {
@@ -2163,6 +2255,9 @@ pub mod arithmetic_reference {
         if matches!(op, Operation::Rem | Operation::Mod) && b == -1 {
             return Ok(0);
         }
+        if matches!(op, Operation::ShiftLeft | Operation::ShiftRight) && !(0..64).contains(&b) {
+            return Err(Fault::ShiftRange);
+        }
         match op {
             Operation::Add => a.checked_add(b),
             Operation::Sub => a.checked_sub(b),
@@ -2170,6 +2265,9 @@ pub mod arithmetic_reference {
             Operation::Div => a.checked_div(b),
             Operation::Rem => a.checked_rem(b),
             Operation::Mod => a.checked_rem_euclid(b),
+            Operation::BitAnd => Some(a & b),
+            Operation::ShiftLeft => Some(a.wrapping_shl(b as u32)),
+            Operation::ShiftRight => Some((a as u64).wrapping_shr(b as u32) as i64),
         }
         .ok_or(Fault::Overflow)
     }
@@ -2200,6 +2298,9 @@ pub mod arithmetic_reference {
                         Operation::Div,
                         Operation::Rem,
                         Operation::Mod,
+                        Operation::BitAnd,
+                        Operation::ShiftLeft,
+                        Operation::ShiftRight,
                     ] {
                         let (x, y) = (i128::from(a), i128::from(b));
                         let expected =
@@ -2207,6 +2308,8 @@ pub mod arithmetic_reference {
                                 && b == 0
                             {
                                 Err(Fault::DivisionByZero)
+                            } else if matches!(op, Operation::ShiftLeft | Operation::ShiftRight) && !(0..64).contains(&b) {
+                                Err(Fault::ShiftRange)
                             } else {
                                 let z = match op {
                                     Operation::Add => x + y,
@@ -2215,6 +2318,9 @@ pub mod arithmetic_reference {
                                     Operation::Div => x / y,
                                     Operation::Rem => x % y,
                                     Operation::Mod => x.rem_euclid(y),
+                                    Operation::BitAnd => x & y,
+                                    Operation::ShiftLeft => i128::from(((a as u64) << (b as u32)) as i64),
+                                    Operation::ShiftRight => i128::from(((a as u64) >> (b as u32)) as i64),
                                 };
                                 i64::try_from(z).map_err(|_| Fault::Overflow)
                             };
@@ -2501,10 +2607,14 @@ mod ir_differential {
             Op::Div => Operation::Div,
             Op::Rem => Operation::Rem,
             Op::Mod => Operation::Mod,
+            Op::BitAnd => Operation::BitAnd,
+            Op::ShiftLeft => Operation::ShiftLeft,
+            Op::ShiftRight => Operation::ShiftRight,
         };
         checked(op, a, b).map_err(|e| match e {
             Fault::Overflow => Error::Overflow,
             Fault::DivisionByZero => Error::DivisionByZero,
+            Fault::ShiftRange => Error::ShiftRange,
         })
     }
 
