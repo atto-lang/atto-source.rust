@@ -93,27 +93,7 @@ fn checked_plan_boundaries() {
     assert!(!valid_plan(format!("{}r64", "a00".repeat(65)).as_bytes()));
 }
 
-// System V AMD64 main inherits argc and argv. No guest values are addresses.
-// The bounded checked plan alphabet cannot inject assembler directives.
-pub fn emit(args: &[OsString]) -> Result<String, &'static str> {
+pub fn emit(args: &[OsString]) -> Result<Vec<u8>, String> {
     let (hash, plan) = checked(args)?;
-    Ok(format!(
-        r#".section .rodata
-.Lpkg: .asciz "archive_store"
-.Lsymbol: .asciz "session_blocking"
-.Ldigest: .asciz "{hash}"
-.Lplan: .asciz "{plan}"
-.text
-.globl main
-.type main,@function
-main:
-    leaq .Lpkg(%rip),%rdx
-    leaq .Lsymbol(%rip),%rcx
-    leaq .Ldigest(%rip),%r8
-    leaq .Lplan(%rip),%r9
-    jmp atto_native_launch_session@PLT
-.size main,.-main
-.section .note.GNU-stack,"",@progbits
-"#
-    ))
+    super::native_object::emit("archive_store", "session_blocking", &hash, Some(&plan))
 }
