@@ -3,6 +3,7 @@
 pub const MAX_SOURCE: usize = 4096;
 const MAX_TOKENS: usize = 256;
 const MAX_DEPTH: usize = 32;
+mod actor_init;
 mod cfg;
 mod callable;
 mod module_names;
@@ -75,7 +76,7 @@ pub enum Error {
     Module(&'static str),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Clone)]
 enum Token<'a> {
     Word(&'a str),
     Num(&'a str),
@@ -652,6 +653,9 @@ pub fn function_signature(source: &str) -> Result<FunctionSignature, Error> {
 }
 
 pub fn parse(source: &str) -> Result<Expr, Error> {
+    if matches!(lex(source)?.as_slice(), [Token::Word("define"), Token::Word("actor"), ..]) {
+        return actor_init::parse_worker(source, &[]);
+    }
     let program = parse_hir(source)?;
     if program.param_count > 0 {
         // Unbound parameters fail closed; use parse_args to supply values.
@@ -672,6 +676,9 @@ pub fn parse(source: &str) -> Result<Expr, Error> {
 /// Parse a program with parameters, binding each parameter to a supplied
 /// `i64` literal in declaration order. Fails closed on arity mismatch.
 pub fn parse_args(source: &str, args: &[i64]) -> Result<Expr, Error> {
+    if matches!(lex(source)?.as_slice(), [Token::Word("define"), Token::Word("actor"), ..]) {
+        return actor_init::parse_worker(source, args);
+    }
     let program = parse_hir(source)?;
     if args.len() != program.param_count {
         return Err(Error::Unsupported);

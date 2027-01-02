@@ -14,6 +14,7 @@
 //! threads and deterministic schedules; they do not establish guest parity.
 
 pub mod admission;
+pub mod startup;
 
 use std::collections::VecDeque;
 pub(crate) mod word;
