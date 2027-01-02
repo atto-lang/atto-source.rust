@@ -5,13 +5,27 @@ use std::{fs, process::ExitCode};
 
 #[cfg(all(feature = "native-session-v1", target_os = "linux", target_arch = "x86_64"))]
 mod native_session;
+#[cfg(all(feature = "native-buffer-v1", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+mod native_buffer;
+#[cfg(all(
+    target_os = "linux",
+    any(
+        all(feature = "native-session-v1", target_arch = "x86_64"),
+        all(feature = "native-buffer-v1", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )
+))]
+mod native_object;
 
 fn run() -> Result<(), String> {
     let a: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(all(feature = "native-buffer-v1", target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    if a.first().is_some_and(|s| s == "--native-dep-v1") {
+        return native_buffer::run(&a);
+    }
     #[cfg(all(feature = "native-session-v1", target_os = "linux", target_arch = "x86_64"))]
     if a.first().is_some_and(|s| s == "--native-session-v1") {
         let asm = native_session::emit(&a)?;
-        return std::io::stdout().lock().write_all(asm.as_bytes()).map_err(|e|e.to_string());
+        return std::io::stdout().lock().write_all(&asm).map_err(|e|e.to_string());
     }
     if a.len() == 1 && a[0] == "--version" {
         println!("attoc-rust {} (NOT_CERTIFIED)", env!("CARGO_PKG_VERSION"));
