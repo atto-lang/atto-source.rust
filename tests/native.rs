@@ -20,6 +20,57 @@ fn run_guest(path: &std::path::Path) -> std::process::Output {
     panic!("guest {} remained busy (ETXTBSY)", path.display());
 }
 
+const SHARED_IDENTITY_IMPORT: &str = "import fnc identity from core.identity;";
+
+#[test]
+fn pinned_identity_has_the_expected_import_contract() {
+    let canonical = include_str!("../library/core/identity.atto");
+    for value in [i64::MIN, -42, 0, 42, i64::MAX] {
+        let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
+        let staged = format!("{canonical} {}", source(&format!("identity({value})")));
+        assert_eq!(evaluate(&parse(&guest).unwrap()), Ok(value));
+        assert_eq!(compile(&guest).unwrap(), compile(&staged).unwrap());
+        assert!(atto_rust::compile_optimized(&guest).is_ok());
+    }
+    for rejected in [
+        "import fnc identity from alloc.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from std.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from core.unknown; pub fnc main():int{return 42;}",
+        "import fnc identity from core.identity; import fnc identity from core.identity; pub fnc main():int{return 42;}",
+        "import fnc identity from core.identity; fnc identity(int a,int b):int{return a+b;} pub fnc main():int{return identity(42);}",
+        "import fnc identity from core.identity; pub fnc main():int{const identity=1; return identity;}",
+        "import fnc identity from core.identity; pub fnc main():int{return identity(1,2);}",
+        "pub fnc main():int{return identity(42);}",
+    ] {
+        assert!(compile(rejected).is_err(), "{rejected}");
+        assert!(atto_rust::compile_optimized(rejected).is_err(), "{rejected}");
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn pinned_identity_executes_in_both_codegen_tiers() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("atto-rust-pinned-core-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let mut count = 0;
+    for value in [i64::MIN, -42, 0, 42, i64::MAX] {
+        let guest = format!("{SHARED_IDENTITY_IMPORT} {}", source(&format!("identity({value})")));
+        for compile_guest in [compile, atto_rust::compile_optimized] {
+            let path = dir.join(format!("guest-{count}"));
+            fs::write(&path, compile_guest(&guest).unwrap()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            let output = run_guest(&path);
+            assert!(output.status.success(), "{guest}");
+            assert_eq!(output.stdout, value.to_le_bytes());
+            count += 1;
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+    assert_eq!(count, 10);
+    println!("NATIVE_SHARED_CORE_IDENTITY_PASS {count}");
+}
+
 #[test]
 fn rejected_before_artifact() {
     for s in [

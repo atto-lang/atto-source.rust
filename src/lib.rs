@@ -509,14 +509,32 @@ fn flatten_modules(source: &str) -> Result<String, Error> {
     out.push_str(&source[kept..]);
     Ok(out)
 }
+/// Link the one reviewed scalar import from the byte-pinned library source.
+/// The expanded program still passes the normal source and token limits.
+fn registered_import(source: &str) -> Result<Option<String>, Error> {
+    if !source.trim_start().starts_with("import") {
+        return Ok(None);
+    }
+    use Token::{Punct as P, Word as W};
+    let (tokens, starts) = lex_starts(source)?;
+    let [W("import"), W("fnc"), W("identity"), W("from"), W("core"), P(b'.'), W("identity"), P(b';'), ..] = tokens.as_slice() else {
+        return Err(Error::Unsupported);
+    };
+    let identity = include_str!("../library/core/identity.atto");
+    Ok(Some(format!("{identity}\n{}", &source[starts[7] + 1..])))
+}
+
 fn parse_hir(source: &str) -> Result<HirProgram, Error> {
-    let source = &flatten_modules(source)?;
+    let linked = registered_import(source)?;
+    let source = &flatten_modules(linked.as_deref().unwrap_or(source))?;
     let mut p = Parser {
         tokens: lex(source)?,
         at: 0,
     };
-    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define") | Token::Punct(b'@'))) {
-        return callable::lower(p);
+    if matches!(p.tokens.first(), Some(Token::Word("fnc" | "type" | "define") | Token::Punct(b'@')))
+        || matches!(p.tokens.as_slice(), [Token::Word("pub"), Token::Word("fnc"), Token::Word(name), ..] if *name != "main")
+    {
+        return callable::lower(p, linked.is_some().then_some("identity"));
     }
     for t in [Token::Word("pub"), Token::Word("fnc"), Token::Word("main")] {
         p.require(t)?;

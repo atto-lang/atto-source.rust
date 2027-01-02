@@ -174,7 +174,9 @@ impl<'a> Parser<'a> {
             }
             self.require(P(b')'))?;
         }
-        self.require(P(b':'))?;
+        if !self.take(Token::ThinArrow) {
+            self.require(P(b':'))?;
+        }
         let factory = owner.is_none() && alias.is_some_and(|a| self.take(W(a)));
         if !factory {
             self.require(W("int"))?;
@@ -625,7 +627,7 @@ fn empty<'a>() -> Lower<'a> {
     }
 }
 
-pub(super) fn lower(mut p: Parser<'_>) -> R<HirProgram> {
+pub(super) fn lower(mut p: Parser<'_>, imported: Option<&str>) -> R<HirProgram> {
     if p.tokens.contains(&P(b'@')) {
         return forwarding::lower(p);
     }
@@ -648,9 +650,13 @@ pub(super) fn lower(mut p: Parser<'_>) -> R<HirProgram> {
     let mut l = empty();
     let mut used: Vec<_> = alias.into_iter().collect();
     loop {
+        if matches!(p.tokens.get(p.at..p.at + 3), Some([W("pub"), W("fnc"), W(name)]) if *name != "main") {
+            p.require(W("pub"))?;
+        }
         if p.take(W("fnc")) {
             let f = p.definition(alias, None, vec![], true)?;
-            if Some(f.name) == alias || l.classes.contains_key(f.name) {
+            if Some(f.name) == alias || l.classes.contains_key(f.name)
+                || (Some(f.name) == imported && used.contains(&f.name)) {
                 return Err(Error::DuplicateBinding);
             }
             used.push(f.name);

@@ -151,7 +151,14 @@ Portable library code for every Atto compiler is maintained once in
 The target is that 50–80% of each compiler's `core`, `alloc` and `std` code comes from there
 ([plan](https://github.com/atto-lang/atto-common-source/blob/main/docs/STDLIB_SHARING_PLAN_V1.md)).
 
-This repository does not pin any shared unit yet. When it starts shipping library code:
+The scalar bootstrap pins `core.identity` and admits the explicit import
+`import fnc identity from core.identity;` before a closed scalar main. The
+compiler links the canonical function body into its existing callable lowering.
+The native tests check the result in both code generation tiers, including
+signed integer boundaries. Additional imports, allocator providers and hosted
+standard library providers are pending qualification.
+
+Use the shared source workflow for additions:
 
 * **Write portable library code in atto-common-source, not here.** That covers algorithms,
   data structures, policies, codecs and checked arithmetic written in Atto. Keep only
